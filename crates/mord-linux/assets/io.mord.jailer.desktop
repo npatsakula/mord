@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Mord
+GenericName=Network Interface App Launcher
+Comment=Launch applications bound to specific network interfaces and VPN tunnels with interface-scoped DNS
+Exec=mord-gui
+Icon=network-vpn
+Terminal=false
+Categories=Network;System;Utility;
+Keywords=vpn;network;interface;dns;split-tunnel;gnome;kde;
+StartupWMClass=mord-gui

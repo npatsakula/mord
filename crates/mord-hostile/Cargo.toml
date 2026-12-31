@@ -1,0 +1,25 @@
+[package]
+name = "mord-hostile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Adversarial escape-testing app and automated cage verification suite for Mord"
+
+[[bin]]
+name = "mord-hostile"
+path = "src/main.rs"
+
+[dependencies]
+mord-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+mord-linux.workspace = true
+mord-backend.workspace = true

@@ -1,0 +1,33 @@
+[package]
+name = "mord-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core models, network/DNS discovery, app discovery, config store, and IPC protocol for Mord"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+directories.workspace = true
+libc.workspace = true
+tokio.workspace = true
+socket2.workspace = true
+base64.workspace = true
+hex.workspace = true
+url.workspace = true
+httparse.workspace = true
+simple-dns.workspace = true
+native-tls.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+plist.workspace = true
+tracing-oslog.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tracing-journald.workspace = true

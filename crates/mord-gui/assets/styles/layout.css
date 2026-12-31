@@ -1,0 +1,414 @@
+/* ============================================================================
+   Floating Liquid Glass Sidebar (macOS) / Clean Docked Sidebar (Linux)
+   ============================================================================ */
+.sidebar {
+  width: var(--sidebar-width);
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 10px 12px;
+  background-color: var(--bg-sidebar-glass);
+  background-image:
+    radial-gradient(circle at 0 0, var(--chainmail-stroke) 1px, transparent 1.2px),
+    radial-gradient(circle at 6px 6px, var(--chainmail-stroke) 1px, transparent 1.2px);
+  background-size: 12px 12px;
+  border-right: 1px solid var(--border-hairline);
+}
+
+.app-shell[data-platform="macos"] .sidebar {
+  margin: var(--sidebar-inset) 0 var(--sidebar-inset) var(--sidebar-inset);
+  border-radius: var(--radius-sidebar);
+  border-right: none;
+  padding: 0 10px 12px;
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-specular-top), var(--glass-specular-ring), var(--shadow-sidebar);
+}
+
+.sidebar-window-bar {
+  height: 38px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  padding: 8px 6px 0;
+}
+
+.app-shell[data-platform="linux"] .sidebar-window-bar {
+  display: none;
+}
+
+/* Concentric Liquid Glass window controls (macOS):
+   Colored with soft specular highlight when focused, native gray when unfocused, glyphs on hover */
+.win-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.win-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: none;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: transparent;
+  transition: background 0.14s ease, color 0.14s ease, transform 0.1s ease, box-shadow 0.14s ease, opacity 0.14s ease;
+}
+
+.win-dot-close {
+  background: #FF5F57;
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.32), 0 0 0 0.5px rgba(0, 0, 0, 0.18);
+}
+
+.win-dot-min {
+  background: #FEBC2E;
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.32), 0 0 0 0.5px rgba(0, 0, 0, 0.18);
+}
+
+.win-dot-max {
+  background: #28C840;
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.32), 0 0 0 0.5px rgba(0, 0, 0, 0.18);
+}
+
+/* Dim to authentic macOS inactive gray when window loses focus */
+.win-controls.unfocused:not(:hover) .win-dot {
+  background: var(--border-strong);
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.16), 0 0 0 0.5px rgba(0, 0, 0, 0.14);
+}
+
+.win-dot svg {
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.win-controls:hover .win-dot svg {
+  opacity: 1;
+}
+
+.win-controls:hover .win-dot-close {
+  color: rgba(77, 0, 0, 0.85);
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.38), 0 1px 4px rgba(255, 95, 87, 0.45);
+}
+
+.win-controls:hover .win-dot-min {
+  color: rgba(110, 62, 0, 0.85);
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.38), 0 1px 4px rgba(254, 188, 46, 0.42);
+}
+
+.win-controls:hover .win-dot-max {
+  color: rgba(0, 74, 16, 0.85);
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.38), 0 1px 4px rgba(40, 200, 64, 0.42);
+}
+
+.win-dot:active {
+  transform: scale(0.92);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 8px 8px 16px;
+}
+
+.brand-mark {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: linear-gradient(155deg, #272219 0%, #3d311d 52%, #191a20 100%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--mord-gold-bright);
+  flex-shrink: 0;
+  overflow: hidden;
+  border: 0.5px solid rgba(224, 168, 59, 0.45);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 232, 168, 0.32),
+    0 5px 14px rgba(0, 0, 0, 0.38);
+}
+
+.brand-mark-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.brand-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.brand-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: -0.018em;
+  color: var(--text-primary);
+}
+
+.brand-version {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bg-input);
+  border: 0.5px solid var(--border-hairline);
+  color: var(--text-muted);
+}
+
+.brand-sub {
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+
+.sidebar-section-label {
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 6px 8px 4px;
+  letter-spacing: 0.01em;
+}
+
+.nav-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+}
+
+.nav-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 8px;
+  border-radius: var(--radius-control);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-body);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+  text-align: left;
+}
+
+.nav-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.nav-btn.active {
+  background: var(--bg-surface-selected);
+  color: var(--sys-blue-text);
+  font-weight: 600;
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
+}
+
+.nav-btn-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.nav-count {
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+}
+
+.nav-btn.active .nav-count {
+  background: var(--blue-soft);
+  color: var(--sys-blue-text);
+}
+
+.engine-pill {
+  margin-top: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--bg-input);
+  border: 0.5px solid var(--border-hairline);
+  box-shadow: var(--glass-specular-top);
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+  color: inherit;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.engine-pill:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+}
+
+.engine-pill-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: var(--text-subhead);
+  font-weight: 600;
+}
+
+.engine-pill-sub {
+  margin-top: 3px;
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.dot.green { background: var(--sys-green); box-shadow: 0 0 8px rgba(48, 209, 88, 0.55); }
+.dot.amber { background: var(--sys-orange); box-shadow: 0 0 8px rgba(255, 159, 10, 0.5); }
+
+/* ============================================================================
+   Main Content Pane & Unified Translucent Toolbar
+   ============================================================================ */
+.main-pane {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  position: relative;
+}
+
+.topbar {
+  height: var(--toolbar-height);
+  flex-shrink: 0;
+  margin: 0 22px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: transparent;
+  border-bottom: 0.5px solid var(--border-hairline);
+  z-index: 10;
+}
+
+.topbar-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.topbar-title {
+  font-size: var(--text-toolbar);
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+}
+
+.topbar-subtitle {
+  font-size: var(--text-subhead);
+  color: var(--text-muted);
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Pill styling for toolbar & table action buttons (macOS 26/27 Liquid Glass capsules) */
+.pill-btn {
+  border-radius: var(--radius-pill) !important;
+  padding-left: 13px !important;
+  padding-right: 13px !important;
+  font-size: 12.5px !important;
+  font-weight: 550 !important;
+  box-shadow: var(--glass-specular-top) !important;
+}
+
+.pill-btn-destructive {
+  border-radius: var(--radius-pill) !important;
+  padding-left: 12px !important;
+  padding-right: 12px !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  background: var(--red-soft) !important;
+  color: var(--sys-red-text) !important;
+  border: 0.5px solid rgba(255, 69, 58, 0.30) !important;
+}
+
+.pill-btn-destructive:hover {
+  background: rgba(255, 69, 58, 0.24) !important;
+}
+
+.pill-btn-primary {
+  border-radius: var(--radius-pill) !important;
+  padding-left: 14px !important;
+  padding-right: 14px !important;
+  font-size: 12.5px !important;
+  font-weight: 650 !important;
+  background: linear-gradient(180deg, var(--mord-gold-bright) 0%, var(--mord-gold) 100%) !important;
+  color: var(--mord-gold-on) !important;
+  border-color: transparent !important;
+  box-shadow: inset 0 1px 0 rgba(255, 246, 214, 0.45), 0 2px 10px rgba(224, 168, 59, 0.28) !important;
+}
+
+.pill-btn-primary:hover {
+  filter: brightness(1.06);
+}
+
+.pill-btn-gold-saved {
+  border-radius: var(--radius-pill) !important;
+  padding-left: 13px !important;
+  padding-right: 13px !important;
+  font-size: 12.5px !important;
+  font-weight: 600 !important;
+  background: var(--mord-gold-soft) !important;
+  color: var(--mord-gold-text) !important;
+  border: 0.5px solid rgba(224, 168, 59, 0.48) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 240, 195, 0.16) !important;
+}
+
+.content {
+  flex: 1;
+  overflow-y: auto;
+  padding: 18px 22px 28px;
+}
+
+/* Sleek macOS-style thin translucent scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+

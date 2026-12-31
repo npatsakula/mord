@@ -1,0 +1,20 @@
+[package]
+name = "mord-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified cross-platform controller bridging Mord GUI/CLI with Linux and macOS network backends"
+
+[dependencies]
+mord-core.workspace = true
+mord-macos.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mord-linux.workspace = true

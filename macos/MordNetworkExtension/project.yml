@@ -1,0 +1,35 @@
+name: Mord
+options:
+  bundleIdPrefix: io.mord
+  deploymentTarget:
+    macOS: "14.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    DEVELOPMENT_TEAM: ${APPLE_TEAM_ID}
+    CODE_SIGN_STYLE: Manual
+    ENABLE_HARDENED_RUNTIME: YES
+
+targets:
+  MordNetworkExtension:
+    type: system-extension
+    platform: macOS
+    sources:
+      - path: Sources
+    entitlements:
+      path: Entitlements/MordNetworkExtension.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.mord.jailer.NetworkExtension
+        INFOPLIST_KEY_CFBundleDisplayName: Mord Network Extension
+        INFOPLIST_KEY_NEMachServiceName: "$(TeamIdentifierPrefix)io.mord.jailer.NetworkExtension"
+    info:
+      path: Info.plist
+      properties:
+        CFBundleIdentifier: io.mord.jailer.NetworkExtension
+        CFBundlePackageType: SYSX
+        NetworkExtension:
+          NEProviderClasses:
+            com.apple.networkextension.app-proxy: "$(PRODUCT_MODULE_NAME).TransparentProxyProvider"
+            com.apple.networkextension.dns-proxy: "$(PRODUCT_MODULE_NAME).DNSProxyProvider"

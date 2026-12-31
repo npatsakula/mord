@@ -1,0 +1,17 @@
+[Unit]
+Description=Mord Per-App Network Interface & VPN Routing Daemon
+After=network-online.target systemd-resolved.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/mordd
+RuntimeDirectory=mord
+RuntimeDirectoryMode=0755
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_KILL
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_KILL
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

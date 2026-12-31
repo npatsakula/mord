@@ -1,0 +1,9 @@
+/target
+/dist
+**/*.rs.bk
+.DS_Store
+*.log
+*.conf
+tunnels.json
+managed_apps.json
+profiles.toml

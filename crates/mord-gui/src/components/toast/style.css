@@ -1,0 +1,121 @@
+.dx-toast-container {
+  position: fixed;
+  z-index: 9999;
+  right: 20px;
+  bottom: 20px;
+  width: min(370px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.dx-toast-container ol {
+  display: flex;
+  flex-direction: column-reverse;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  gap: 10px;
+}
+
+.dx-toast-container li {
+  display: flex;
+  pointer-events: auto;
+}
+
+.dx-toast {
+  z-index: calc(var(--toast-count) - var(--toast-index));
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 54px;
+  height: auto;
+  box-sizing: border-box;
+  padding: 12px 14px;
+  border: 0.5px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-sheet-glass);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-specular-top), 0 12px 32px rgba(0, 0, 0, 0.36);
+  opacity: calc(1 - var(--toast-hidden));
+  transition: transform 0.2s ease, opacity 0.2s ease;
+
+  --toast-hidden: calc(min(max(0, var(--toast-index) - 3), 1));
+}
+
+.dx-toast[data-top] {
+  animation: dx-toast-slide-in 0.2s ease-out;
+}
+
+@keyframes dx-toast-slide-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.97);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.dx-toast[data-type="success"] {
+  border-left: 3px solid var(--sys-green);
+}
+
+.dx-toast[data-type="error"] {
+  border-left: 3px solid var(--sys-red);
+}
+
+.dx-toast[data-type="warning"] {
+  border-left: 3px solid var(--sys-orange);
+}
+
+.dx-toast[data-type="info"] {
+  border-left: 3px solid var(--mord-gold);
+}
+
+.dx-toast-content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.dx-toast-title {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.dx-toast-description {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.dx-toast-close {
+  flex-shrink: 0;
+  align-self: flex-start;
+  padding: 2px 4px;
+  border: none;
+  margin: -2px -4px 0 0;
+  background: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  border-radius: 6px;
+  transition: color 0.12s ease, background 0.12s ease;
+}
+
+.dx-toast-close:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}

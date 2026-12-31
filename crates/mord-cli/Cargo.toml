@@ -1,0 +1,17 @@
+[package]
+name = "mord-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line interface for launching and inspecting Mord interface-bound apps"
+
+[[bin]]
+name = "mord"
+path = "src/main.rs"
+
+[dependencies]
+mord-core.workspace = true
+mord-backend.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+uuid.workspace = true

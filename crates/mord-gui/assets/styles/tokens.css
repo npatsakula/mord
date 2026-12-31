@@ -1,0 +1,252 @@
+/* ============================================================================
+   Mord — Apple macOS 26/27 ("Liquid Glass") HIG Stylesheet
+   Layered cleanly over official DioxusLabs/components theme tokens.
+   - Automatic Light & Dark Mode via prefers-color-scheme
+   - Concentric corner radii (Window 22px -> Floating Sidebar 14px -> Controls 8px / Pills)
+   - Navigation-only Liquid Glass ("no glass-on-glass") + Reduce Transparency fallback
+   - Platform-aware chrome (data-platform="macos" vs "linux" GNOME/KDE)
+   ============================================================================ */
+
+:root {
+  color-scheme: light dark;
+
+  /* --- Typography (SF Pro on macOS, system UI on Linux GNOME/KDE) --- */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+               "Inter", "Cantarell", "Noto Sans", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, "JetBrains Mono", monospace;
+
+  --text-page-title: 20px;
+  --text-toolbar: 15px;
+  --text-body: 13px;
+  --text-subhead: 12px;
+  --text-caption: 11px;
+
+  /* --- Spacing & Chrome Metrics --- */
+  --toolbar-height: 54px;
+  --sidebar-width: 242px;
+  --sidebar-inset: 8px;
+  --traffic-light-clearance-y: 50px;
+
+  /* --- Concentric Radii --- */
+  --radius-sidebar: 14px;
+  --radius-sheet: 20px;
+  --radius-panel: 12px;
+  --radius-control: 8px;
+  --radius-pill: 9999px;
+
+  /* --- Liquid Glass Optics --- */
+  --glass-blur: blur(26px) saturate(185%);
+  --glass-blur-sheet: blur(38px) saturate(195%);
+
+  /* --- LIGHT MODE: Parchment Stone & Burnished Iron/Gold --- */
+  --bg-canvas: #f5f3ee;
+  --bg-sidebar-glass: rgba(247, 244, 238, 0.80);
+  --bg-toolbar-glass: rgba(245, 243, 238, 0.82);
+  --bg-surface: #ffffff;
+  --bg-surface-subtle: #faf8f4;
+  --bg-surface-hover: rgba(34, 28, 18, 0.042);
+  --bg-surface-selected: rgba(180, 126, 26, 0.12);
+  --bg-input: rgba(34, 28, 18, 0.05);
+  --bg-sheet-glass: rgba(252, 250, 246, 0.97);
+  --bg-segmented-track: rgba(34, 28, 18, 0.065);
+  --bg-segmented-thumb: #ffffff;
+
+  --border-hairline: rgba(34, 28, 18, 0.09);
+  --border-strong: rgba(34, 28, 18, 0.18);
+  --glass-specular-top: inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  --glass-specular-ring: inset 0 0 0 0.5px rgba(255, 255, 255, 0.68);
+  --shadow-sidebar: 0 2px 14px rgba(24, 19, 10, 0.07), 0 0 0 0.5px rgba(24, 19, 10, 0.09);
+  --shadow-card: 0 1px 3px rgba(24, 19, 10, 0.05), 0 0 0 0.5px rgba(24, 19, 10, 0.08);
+  --shadow-sheet: 0 24px 64px rgba(24, 19, 10, 0.24), 0 0 0 0.5px rgba(24, 19, 10, 0.14);
+
+  --text-primary: rgba(20, 18, 15, 0.90);
+  --text-secondary: rgba(20, 18, 15, 0.58);
+  --text-muted: rgba(20, 18, 15, 0.40);
+
+  /* Mord Hammered Gold Primary Accent + Crisp Semantic Colors (Light) */
+  --mord-gold: #b57c16;
+  --mord-gold-bright: #d4982a;
+  --mord-gold-text: #8c5c08;
+  --mord-gold-soft: rgba(181, 124, 22, 0.14);
+  --mord-gold-on: #ffffff;
+  --chainmail-stroke: rgba(30, 26, 20, 0.038);
+
+  --sys-blue: #b57c16;
+  --sys-blue-text: #8c5c08;
+  --sys-green: #2fa84f;
+  --sys-green-text: #1b7a34;
+  --sys-orange: #e08200;
+  --sys-orange-text: #a85900;
+  --sys-red: #dc352c;
+  --sys-red-text: #b8251e;
+  --sys-purple: #7a62c9;
+  --sys-purple-text: #5a43a8;
+  --sys-teal: #248ea6;
+  --sys-teal-text: #0f6c82;
+
+  --blue-soft: rgba(181, 124, 22, 0.14);
+  --green-soft: rgba(47, 168, 79, 0.14);
+  --orange-soft: rgba(224, 130, 0, 0.14);
+  --red-soft: rgba(220, 53, 44, 0.12);
+  --purple-soft: rgba(122, 98, 201, 0.13);
+  --teal-soft: rgba(36, 142, 166, 0.14);
+
+  /* Align official dx-components-theme.css variables (Light) */
+  --primary-color: #ffffff;
+  --primary-color-1: #fbfbfd;
+  --primary-color-2: #f5f5f7;
+  --primary-color-3: #ffffff;
+  --primary-color-4: #f0f0f4;
+  --primary-color-5: #e8e8ee;
+  --primary-color-6: rgba(0, 0, 0, 0.10);
+  --primary-color-7: rgba(0, 0, 0, 0.18);
+
+  --secondary-color: rgba(0, 0, 0, 0.88);
+  --secondary-color-1: rgba(0, 0, 0, 0.90);
+  --secondary-color-2: rgba(0, 0, 0, 0.82);
+  --secondary-color-3: rgba(0, 0, 0, 0.78);
+  --secondary-color-4: rgba(0, 0, 0, 0.88);
+  --secondary-color-5: rgba(0, 0, 0, 0.50);
+  --secondary-color-6: rgba(0, 0, 0, 0.20);
+
+  --focused-border-color: #b57c16;
+  --primary-success-color: #ecfdf5;
+  --secondary-success-color: #1B7F37;
+  --primary-warning-color: #fffbeb;
+  --secondary-warning-color: #B25900;
+  --primary-error-color: #FF3B30;
+  --secondary-error-color: #C92A22;
+  --contrast-error-color: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    /* --- DARK MODE: Forged Chainmail Iron & Hammered Lannister Gold --- */
+    --bg-canvas: #121316;
+    --bg-sidebar-glass: rgba(26, 27, 32, 0.80);
+    --bg-toolbar-glass: rgba(18, 19, 22, 0.80);
+    --bg-surface: rgba(31, 32, 38, 0.88);
+    --bg-surface-subtle: rgba(23, 24, 29, 0.84);
+    --bg-surface-hover: rgba(255, 255, 255, 0.055);
+    --bg-surface-selected: rgba(224, 168, 59, 0.14);
+    --bg-input: rgba(255, 255, 255, 0.068);
+    --bg-sheet-glass: rgba(21, 22, 26, 0.97);
+    --bg-segmented-track: rgba(255, 255, 255, 0.075);
+    --bg-segmented-thumb: rgba(255, 255, 255, 0.17);
+
+    --border-hairline: rgba(255, 255, 255, 0.088);
+    --border-strong: rgba(224, 168, 59, 0.28);
+    --glass-specular-top: inset 0 1px 0 rgba(255, 244, 214, 0.11);
+    --glass-specular-ring: inset 0 0 0 0.5px rgba(255, 244, 214, 0.10);
+    --shadow-sidebar: 0 12px 32px rgba(0, 0, 0, 0.48), 0 0 0 0.5px rgba(255, 255, 255, 0.09);
+    --shadow-card: 0 2px 12px rgba(0, 0, 0, 0.30), 0 0 0 0.5px rgba(255, 255, 255, 0.07);
+    --shadow-sheet: 0 28px 72px rgba(0, 0, 0, 0.66), 0 0 0 0.5px rgba(224, 168, 59, 0.18);
+
+    --text-primary: rgba(246, 243, 236, 0.93);
+    --text-secondary: rgba(220, 216, 206, 0.64);
+    --text-muted: rgba(200, 196, 186, 0.42);
+
+    --mord-gold: #e0a83b;
+    --mord-gold-bright: #f2c14e;
+    --mord-gold-text: #f3c862;
+    --mord-gold-soft: rgba(224, 168, 59, 0.16);
+    --mord-gold-on: #15120b;
+    --chainmail-stroke: rgba(255, 240, 205, 0.032);
+
+    --sys-blue: #e0a83b;
+    --sys-blue-text: #f3c862;
+    --sys-green: #30D158;
+    --sys-green-text: #6EE78E;
+    --sys-orange: #FF9F0A;
+    --sys-orange-text: #FFC057;
+    --sys-red: #FF453A;
+    --sys-red-text: #FF827B;
+    --sys-purple: #a78bfa;
+    --sys-purple-text: #c4b5fd;
+    --sys-teal: #56c2d6;
+    --sys-teal-text: #86dce8;
+
+    --blue-soft: rgba(224, 168, 59, 0.17);
+    --green-soft: rgba(48, 209, 88, 0.16);
+    --orange-soft: rgba(255, 159, 10, 0.16);
+    --red-soft: rgba(255, 69, 58, 0.16);
+    --purple-soft: rgba(167, 139, 250, 0.16);
+    --teal-soft: rgba(86, 194, 214, 0.15);
+
+    /* Align official dx-components-theme.css variables (Dark) */
+    --primary-color: #121316;
+    --primary-color-1: #18191e;
+    --primary-color-2: #1d1e24;
+    --primary-color-3: #23242b;
+    --primary-color-4: #2a2b33;
+    --primary-color-5: #33353e;
+    --primary-color-6: rgba(255, 255, 255, 0.11);
+    --primary-color-7: rgba(224, 168, 59, 0.28);
+
+    --secondary-color: rgba(246, 243, 236, 0.93);
+    --secondary-color-1: rgba(246, 243, 236, 0.95);
+    --secondary-color-2: rgba(240, 236, 226, 0.85);
+    --secondary-color-3: rgba(235, 230, 220, 0.80);
+    --secondary-color-4: rgba(246, 243, 236, 0.92);
+    --secondary-color-5: rgba(210, 206, 196, 0.54);
+    --secondary-color-6: rgba(255, 255, 255, 0.22);
+
+    --focused-border-color: #e0a83b;
+    --primary-success-color: #052e16;
+    --secondary-success-color: #6EE78E;
+    --primary-warning-color: #342203;
+    --secondary-warning-color: #FFC057;
+    --primary-error-color: #c82820;
+    --secondary-error-color: #FF827B;
+    --contrast-error-color: #ffffff;
+  }
+}
+
+/* Accessibility: Honor macOS Reduce Transparency */
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --glass-blur: none;
+    --glass-blur-sheet: none;
+    --bg-sidebar-glass: var(--bg-surface);
+    --bg-toolbar-glass: var(--bg-canvas);
+    --bg-sheet-glass: var(--bg-surface);
+  }
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body {
+  width: 100%;
+  height: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  line-height: 1.45;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* Subtle torchlight-gold & cold Eyrie steel ambient glow behind the chainmail sidebar */
+.app-shell {
+  display: flex;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse 360px 260px at 76px 36px, var(--mord-gold-soft), transparent 72%),
+    radial-gradient(ellipse 300px 260px at 90px 100%, rgba(100, 128, 178, 0.11), transparent 72%),
+    var(--bg-canvas);
+}
+
+.drag-region {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+

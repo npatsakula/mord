@@ -1,0 +1,27 @@
+[package]
+name = "mord-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform Dioxus 0.7 Desktop GUI for Mord"
+
+[[bin]]
+name = "mord-gui"
+path = "src/main.rs"
+
+[dependencies]
+mord-core.workspace = true
+mord-backend.workspace = true
+dioxus.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+base64.workspace = true
+dioxus-icons = { version = "0.1.0", default-features = false }
+dioxus-primitives = { git = "https://github.com/DioxusLabs/components", rev = "refs/heads/v0.7", version = "0.0.1", default-features = false }
+
+[dev-dependencies]
+dioxus-ssr.workspace = true

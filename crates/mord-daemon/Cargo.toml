@@ -1,0 +1,22 @@
+[package]
+name = "mord-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Privileged Linux networking daemon (`mordd`) for cgroup v2, nftables, and interface-bound DNS"
+
+[[bin]]
+name = "mordd"
+path = "src/main.rs"
+
+[dependencies]
+mord-core.workspace = true
+mord-linux.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

@@ -1,0 +1,25 @@
+[application]
+name = "Mord"
+default_platform = "desktop"
+
+[web.app]
+title = "Mord — Eyrie Network Jailer"
+
+[bundle]
+identifier = "io.mord.jailer"
+publisher = "Mord"
+icon = [
+    "../../packaging/icons/Mord.icns",
+    "../../packaging/icons/linux/mord-512.png",
+    "../../packaging/icons/linux/mord-256.png",
+    "../../packaging/icons/linux/mord-128.png",
+    "../../packaging/icons/linux/mord-64.png",
+    "../../packaging/icons/linux/mord-32.png",
+]
+category = "Utility"
+short_description = "Eyrie Network Jailer — bind applications to VPN tunnels, network interfaces, or proxies"
+long_description = "Launch and manage desktop applications caged to specific VPN tunnels (AmneziaWG, WireGuard, Tailscale), physical network interfaces, or HTTP/SOCKS5 proxies with scoped DNS and fail-closed Moon Door leak protection."
+
+[components.registry]
+git = "https://github.com/dioxuslabs/components"
+rev = "origin/v0.7"

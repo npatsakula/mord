@@ -1,0 +1,19 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Mord
+GenericName=Network Interface & VPN App Launcher
+Comment=Cage applications to specific VPN tunnels, network interfaces, or HTTP/SOCKS5 proxies with scoped DNS
+Exec=/usr/local/bin/mord-gui
+TryExec=/usr/local/bin/mord-gui
+Icon=io.mord.jailer
+Terminal=false
+Categories=Network;Utility;Security;System;
+Keywords=vpn;wireguard;amnezia;proxy;network;interface;dns;jail;
+StartupNotify=true
+StartupWMClass=mord-gui
+Actions=Tray;
+
+[Desktop Action Tray]
+Name=Start Minimized to Tray
+Exec=/usr/local/bin/mord-gui --tray
