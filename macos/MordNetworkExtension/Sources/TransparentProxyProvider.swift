@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
-import NetworkExtension
+import Network
+@preconcurrency import NetworkExtension
 import os.log
 
 /// macOS `NETransparentProxyProvider` that intercepts per-app TCP & UDP flows and either:
@@ -118,7 +119,7 @@ public final class TransparentProxyProvider: NETransparentProxyProvider {
                     )
                 }
 
-                flow.open(withLocalEndpoint: nil) { openErr in
+                flow.open(withLocalFlowEndpoint: nil) { openErr in
                     if openErr != nil {
                         close(fd)
                         return
@@ -200,30 +201,37 @@ public final class TransparentProxyProvider: NETransparentProxyProvider {
             flow.closeWriteWithError(err)
             return
         }
-        flow.open(withLocalEndpoint: nil) { [weak self] openErr in
+        flow.open(withLocalFlowEndpoint: nil) { [weak self] openErr in
             guard openErr == nil else { return }
             self?.pumpUdp(flow: flow, rule: rule)
         }
     }
 
     private func pumpUdp(flow: NEAppProxyUDPFlow, rule: BindingRule) {
-        flow.readDatagrams { [weak self] datagrams, endpoints, err in
-            guard err == nil, let datagrams, let endpoints, !datagrams.isEmpty else {
+        flow.readDatagrams { [weak self] datagrams, err in
+            guard err == nil, let datagrams, !datagrams.isEmpty else {
                 flow.closeReadWithError(err)
                 flow.closeWriteWithError(err)
                 return
             }
 
             let targetIface = rule.interface ?? rule.proxy?.viaInterface ?? ""
-            for (payload, endpoint) in zip(datagrams, endpoints) {
-                guard let hostEp = endpoint as? NWHostEndpoint,
-                      let port = UInt16(hostEp.port) else { continue }
+            for (payload, endpoint) in datagrams {
+                guard case let .hostPort(host, nwPort) = endpoint else { continue }
+                let hostStr: String
+                switch host {
+                case let .name(name, _): hostStr = name
+                case let .ipv4(addr): hostStr = "\(addr)"
+                case let .ipv6(addr): hostStr = "\(addr)"
+                @unknown default: continue
+                }
+                let port = nwPort.rawValue
 
                 self?.ioQueue.async {
                     // Anti-escape: redirect hardcoded UDP:53 queries (e.g., 8.8.8.8:53) to the rule's scoped DNS.
                     let dstHost = (port == 53 && !rule.resolvedDns.isEmpty)
                         ? rule.resolvedDns[0]
-                        : hostEp.hostname
+                        : hostStr
 
                     if !targetIface.isEmpty,
                        let resp = try? BoundSocketRelay.exchangeUdpDatagram(
@@ -232,7 +240,7 @@ public final class TransparentProxyProvider: NETransparentProxyProvider {
                            port: port,
                            interfaceName: targetIface
                        ) {
-                        flow.writeDatagrams([resp], sentBy: [endpoint]) { _ in }
+                        flow.writeDatagrams([(resp, endpoint)]) { _ in }
                     }
                 }
             }

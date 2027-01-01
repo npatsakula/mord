@@ -1,5 +1,6 @@
 import Foundation
-import NetworkExtension
+import Network
+@preconcurrency import NetworkExtension
 import os.log
 
 /// macOS `NEDNSProxyProvider` that intercepts per-application DNS queries (which otherwise
@@ -53,15 +54,15 @@ public final class DNSProxyProvider: NEDNSProxyProvider {
     }
 
     private func handleDnsUdpFlow(_ flow: NEAppProxyUDPFlow, rule: BindingRule) {
-        flow.open(withLocalEndpoint: nil) { [weak self] err in
+        flow.open(withLocalFlowEndpoint: nil) { [weak self] err in
             guard err == nil else { return }
             self?.pumpDnsDatagrams(flow: flow, rule: rule)
         }
     }
 
     private func pumpDnsDatagrams(flow: NEAppProxyUDPFlow, rule: BindingRule) {
-        flow.readDatagrams { [weak self] datagrams, endpoints, err in
-            guard err == nil, let datagrams, let endpoints, !datagrams.isEmpty else {
+        flow.readDatagrams { [weak self] datagrams, err in
+            guard err == nil, let datagrams, !datagrams.isEmpty else {
                 flow.closeReadWithError(err)
                 flow.closeWriteWithError(err)
                 return
@@ -69,7 +70,7 @@ public final class DNSProxyProvider: NEDNSProxyProvider {
 
             let targetIface = rule.interface ?? rule.proxy?.viaInterface ?? ""
             guard !targetIface.isEmpty else { return }
-            for (query, originalEndpoint) in zip(datagrams, endpoints) {
+            for (query, originalEndpoint) in datagrams {
                 self?.dnsQueue.async {
                     for dnsServer in rule.resolvedDns {
                         if let answer = try? BoundSocketRelay.exchangeUdpDatagram(
@@ -78,7 +79,7 @@ public final class DNSProxyProvider: NEDNSProxyProvider {
                             port: 53,
                             interfaceName: targetIface
                         ) {
-                            flow.writeDatagrams([answer], sentBy: [originalEndpoint]) { _ in }
+                            flow.writeDatagrams([(answer, originalEndpoint)]) { _ in }
                             return
                         }
                     }

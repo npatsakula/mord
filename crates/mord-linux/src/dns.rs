@@ -1,4 +1,3 @@
-use std::ffi::CString;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -140,6 +139,7 @@ pub fn bind_socket_to_interface(sock: &Socket, interface: &str, target: IpAddr) 
 
     #[cfg(target_os = "macos")]
     {
+        use std::ffi::CString;
         use std::os::fd::AsRawFd;
         let c_iface = CString::new(interface)?;
         let ifindex = unsafe { libc::if_nametoindex(c_iface.as_ptr()) };
