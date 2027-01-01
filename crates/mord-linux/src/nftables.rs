@@ -192,6 +192,7 @@ impl RoutingPlan {
 add chain inet {NFT_TABLE} output {{ type route hook output priority mangle; policy accept; }}
 add chain inet {NFT_TABLE} filter_output {{ type filter hook output priority 0; policy accept; }}
 add chain inet {NFT_TABLE} filter_input {{ type filter hook input priority 0; policy accept; }}
+add chain inet {NFT_TABLE} filter_postrouting {{ type filter hook postrouting priority 0; policy accept; }}
 add chain inet {NFT_TABLE} nat_output {{ type nat hook output priority dstnat; policy accept; }}
 add chain inet {NFT_TABLE} postrouting {{ type nat hook postrouting priority srcnat; policy accept; }}
 "#
@@ -264,12 +265,11 @@ add chain inet {NFT_TABLE} postrouting {{ type nat hook postrouting priority src
                             "add rule inet {NFT_TABLE} nat_output socket cgroupv2 level 2 \"{cg}\" {daddr_expr} accept comment \"{comment}\"\n"
                         ));
                         script.push_str(&format!(
-                            "add rule inet {NFT_TABLE} filter_output socket cgroupv2 level 2 \"{cg}\" {daddr_expr} oifname \"{}\" counter accept comment \"{tx_comment}\"\n",
-                            sec.interface_name
+                            "add rule inet {NFT_TABLE} filter_output socket cgroupv2 level 2 \"{cg}\" {daddr_expr} counter accept comment \"{tx_comment}\"\n"
                         ));
                         if self.kill_switch {
                             script.push_str(&format!(
-                                "add rule inet {NFT_TABLE} filter_output socket cgroupv2 level 2 \"{cg}\" {daddr_expr} oifname != \"lo\" oifname != \"{}\" drop comment \"{comment}\"\n",
+                                "add rule inet {NFT_TABLE} filter_postrouting meta mark {mark_hex} oifname != \"lo\" oifname != \"{}\" counter drop comment \"{comment}\"\n",
                                 sec.interface_name
                             ));
                         }
@@ -334,11 +334,14 @@ add chain inet {NFT_TABLE} postrouting {{ type nat hook postrouting priority src
                 "add rule inet {NFT_TABLE} output socket cgroupv2 level 2 \"{cg}\" oifname != \"lo\" counter meta mark set {mark_hex} comment \"{comment}\"\n"
             ));
 
-            // Strict interface egress whitelist: unconditionally drop any packet attempting to
-            // exit via ANY interface other than `lo` or `<iface_name>` (e.g., if VPN drops or app uses SO_BINDTODEVICE).
+            // Strict interface egress whitelist enforced in `filter_postrouting` (where `oifname`
+            // reflects the true post-reroute egress interface after `type route` rerouting, unlike
+            // `filter_output` which sees the stale pre-reroute `state->out`). Unconditionally drops
+            // any marked packet attempting to exit via ANY interface other than `lo` or `<iface_name>`
+            // (defeating `SO_BINDTODEVICE` escapes or VPN-down fallback).
             if self.kill_switch {
                 script.push_str(&format!(
-                    "add rule inet {NFT_TABLE} filter_output socket cgroupv2 level 2 \"{cg}\" oifname != \"lo\" oifname != \"{iface_name}\" counter drop comment \"{comment}\"\n"
+                    "add rule inet {NFT_TABLE} filter_postrouting meta mark {mark_hex} oifname != \"lo\" oifname != \"{iface_name}\" counter drop comment \"{comment}\"\n"
                 ));
             }
 
@@ -1004,7 +1007,7 @@ mod tests {
         let iface = sample_vpn_iface("wg0", 7);
         let active_plan = RoutingPlan::build_for_interface(app_id, &scope, &iface, true, None);
         let active_nft = active_plan.render_apply_nft_script();
-        assert!(active_nft.contains("oifname != \"lo\" oifname != \"wg0\" counter drop"));
+        assert!(active_nft.contains("filter_postrouting meta mark 0x4d000007 oifname != \"lo\" oifname != \"wg0\" counter drop"));
 
         let closed = RoutingPlan::build_closed_cage(app_id, &scope);
         let closed_nft = closed.render_apply_nft_script();

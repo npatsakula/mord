@@ -379,6 +379,9 @@ impl TestTopology {
                 .args(["route", "flush", "table", &table.to_string()])
                 .status();
         }
+        let _ = Command::new("nft")
+            .args(["delete", "table", "inet", "mord"])
+            .status();
         let _ = Command::new("ip")
             .args(["link", "del", VETH_VPN_HOST])
             .status();
