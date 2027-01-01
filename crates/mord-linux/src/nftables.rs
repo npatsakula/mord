@@ -1,9 +1,12 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use mord_core::{IpCidr, NetworkInterface, RouteAction, RouteMatcher, RouteRule};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::cgroup::CgroupScope;
@@ -488,29 +491,14 @@ add chain inet {NFT_TABLE} postrouting {{ type nat hook postrouting priority src
             enable_loose_rp_filter(iface);
         }
 
-        for args in self.render_ip_commands() {
-            // `ip rule` does not support `replace` in iproute2; make `add` idempotent by
-            // deleting any identical existing rule first (ignoring ENOENT).
-            if let Some(add_pos) = args.iter().position(|a| a == "add")
-                && add_pos > 0
-                && args[add_pos - 1] == "rule"
-            {
-                let mut del_args = args.clone();
-                del_args[add_pos] = "del".into();
-                let _ = Command::new("ip")
-                    .args(&del_args)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-            }
+        #[cfg(target_os = "linux")]
+        {
+            apply_ip_rules_rtnetlink(self)?;
+        }
 
-            let status = Command::new("ip")
-                .args(&args)
-                .status()
-                .with_context(|| format!("failed to execute `ip {}`", args.join(" ")))?;
-            if !status.success() {
-                bail!("`ip {}` exited with {status}", args.join(" "));
-            }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self.render_ip_commands();
         }
         Ok(())
     }
@@ -616,95 +604,376 @@ fn append_interface_ip_commands(
     }
 }
 
+/// Apply IPv4/IPv6 policy routes and fwmark rules directly via `rtnetlink` (`NETLINK_ROUTE`),
+/// with zero `iproute2` CLI subprocesses.
+#[cfg(target_os = "linux")]
+fn apply_ip_rules_rtnetlink(plan: &RoutingPlan) -> Result<()> {
+    use std::net::Ipv6Addr;
+
+    use futures::TryStreamExt;
+    use netlink_packet_route::rule::{RuleAction, RuleAttribute};
+    use rtnetlink::{IpVersion, RouteMessageBuilder};
+
+    #[derive(Clone)]
+    struct TargetSpec {
+        iface_name: String,
+        ifindex: u32,
+        fwmark: u32,
+        route_table: u32,
+        gateway: Option<IpAddr>,
+        is_point_to_point: bool,
+        has_global_ipv6: bool,
+        kill_switch: bool,
+    }
+
+    let mut targets = Vec::new();
+    if let Some(ref iface_name) = plan.interface_name {
+        targets.push(TargetSpec {
+            iface_name: iface_name.clone(),
+            ifindex: resolve_linux_ifindex(iface_name, plan.interface_index)?,
+            fwmark: plan.fwmark,
+            route_table: plan.route_table,
+            gateway: plan.gateway,
+            is_point_to_point: plan.is_point_to_point,
+            has_global_ipv6: plan.has_global_ipv6,
+            kill_switch: plan.kill_switch,
+        });
+    }
+    for sec in plan.extra_interfaces.values() {
+        targets.push(TargetSpec {
+            iface_name: sec.interface_name.clone(),
+            ifindex: resolve_linux_ifindex(&sec.interface_name, sec.interface_index)?,
+            fwmark: sec.fwmark,
+            route_table: sec.route_table,
+            gateway: sec.gateway,
+            is_point_to_point: sec.is_point_to_point,
+            has_global_ipv6: sec.has_global_ipv6,
+            kill_switch: plan.kill_switch,
+        });
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    let fut = async move {
+        let (conn, handle, _) =
+            rtnetlink::new_connection().context("failed to open NETLINK_ROUTE socket")?;
+        let conn_task = tokio::spawn(conn);
+
+        async fn ensure_fwmark_rule(
+            handle: &rtnetlink::Handle,
+            ip_ver: IpVersion,
+            fwmark: u32,
+            priority: u32,
+            table: Option<u32>,
+            action: RuleAction,
+        ) -> Result<()> {
+            let is_v4 = matches!(ip_ver, IpVersion::V4);
+            // Delete any existing identical rule to stay idempotent without duplicates.
+            let mut rules = handle.rule().get(ip_ver).execute();
+            let mut to_delete = Vec::new();
+            while let Some(rule) = rules.try_next().await? {
+                if rule.header.action != action {
+                    continue;
+                }
+                let has_mark = rule
+                    .attributes
+                    .iter()
+                    .any(|a| matches!(a, RuleAttribute::FwMark(m) if *m == fwmark));
+                let has_prio = rule
+                    .attributes
+                    .iter()
+                    .any(|a| matches!(a, RuleAttribute::Priority(p) if *p == priority));
+                if has_mark && has_prio {
+                    to_delete.push(rule);
+                }
+            }
+            for rule in to_delete {
+                let _ = handle.rule().del(rule).execute().await;
+            }
+
+            if is_v4 {
+                let req = handle
+                    .rule()
+                    .add()
+                    .v4()
+                    .fw_mark(fwmark)
+                    .priority(priority)
+                    .action(action);
+                let req = if let Some(t) = table {
+                    req.table_id(t)
+                } else {
+                    req
+                };
+                req.execute().await
+            } else {
+                let req = handle
+                    .rule()
+                    .add()
+                    .v6()
+                    .fw_mark(fwmark)
+                    .priority(priority)
+                    .action(action);
+                let req = if let Some(t) = table {
+                    req.table_id(t)
+                } else {
+                    req
+                };
+                req.execute().await
+            }
+            .with_context(|| format!("rtnetlink rule add fwmark 0x{fwmark:08x} failed"))?;
+            Ok(())
+        }
+
+        let res: Result<()> = async {
+            for t in &targets {
+                // 1. Default IPv4 route in dedicated table (NLM_F_REPLACE)
+                let mut builder = RouteMessageBuilder::<Ipv4Addr>::new()
+                    .output_interface(t.ifindex)
+                    .table_id(t.route_table);
+                if !t.is_point_to_point
+                    && let Some(IpAddr::V4(gw)) = t.gateway
+                {
+                    builder = builder.gateway(gw);
+                }
+                handle
+                    .route()
+                    .add(builder.build())
+                    .replace()
+                    .execute()
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "rtnetlink IPv4 route replace dev {} table {} failed",
+                            t.iface_name, t.route_table
+                        )
+                    })?;
+
+                // 2. IPv4 fwmark lookup rule (prio 5000)
+                ensure_fwmark_rule(
+                    &handle,
+                    IpVersion::V4,
+                    t.fwmark,
+                    5000,
+                    Some(t.route_table),
+                    RuleAction::ToTable,
+                )
+                .await?;
+
+                // 3. IPv4 kill-switch blackhole rule (prio 5010)
+                if t.kill_switch {
+                    ensure_fwmark_rule(
+                        &handle,
+                        IpVersion::V4,
+                        t.fwmark,
+                        5010,
+                        None,
+                        RuleAction::Blackhole,
+                    )
+                    .await?;
+                }
+
+                // 4. Optional IPv6 policy routing
+                if t.has_global_ipv6 {
+                    let builder6 = RouteMessageBuilder::<Ipv6Addr>::new()
+                        .output_interface(t.ifindex)
+                        .table_id(t.route_table);
+                    handle
+                        .route()
+                        .add(builder6.build())
+                        .replace()
+                        .execute()
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "rtnetlink IPv6 route replace dev {} table {} failed",
+                                t.iface_name, t.route_table
+                            )
+                        })?;
+
+                    ensure_fwmark_rule(
+                        &handle,
+                        IpVersion::V6,
+                        t.fwmark,
+                        5000,
+                        Some(t.route_table),
+                        RuleAction::ToTable,
+                    )
+                    .await?;
+
+                    if t.kill_switch {
+                        ensure_fwmark_rule(
+                            &handle,
+                            IpVersion::V6,
+                            t.fwmark,
+                            5010,
+                            None,
+                            RuleAction::Blackhole,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        conn_task.abort();
+        res
+    };
+
+    let run = move || -> Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("failed to build tokio runtime for rtnetlink")?;
+        rt.block_on(fut)
+    };
+
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(run)
+            .join()
+            .map_err(|_| anyhow::anyhow!("rtnetlink worker thread panicked"))?
+    } else {
+        run()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_ifindex(iface_name: &str, fallback: u32) -> Result<u32> {
+    let c = std::ffi::CString::new(iface_name)?;
+    let idx = unsafe { libc::if_nametoindex(c.as_ptr()) };
+    if idx > 0 {
+        Ok(idx)
+    } else if fallback > 0 {
+        Ok(fallback)
+    } else {
+        bail!("Linux interface `{iface_name}` not found")
+    }
+}
+
+/// Strongly-typed `nft -j list table inet mord` JSON response schema.
+#[derive(Debug, Deserialize)]
+struct NftListRoot {
+    #[serde(default)]
+    nftables: Vec<NftEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NftEntry {
+    rule: Option<NftRuleObj>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NftRuleObj {
+    chain: String,
+    handle: u64,
+    #[serde(default)]
+    comment: Option<String>,
+    #[serde(default)]
+    expr: Vec<NftExprObj>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NftExprObj {
+    counter: Option<NftCounterObj>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NftCounterObj {
+    #[serde(default)]
+    bytes: u64,
+}
+
 fn collect_delete_lines_for_app(app_id: Uuid) -> Result<String> {
     let out = Command::new("nft")
-        .args(["-a", "list", "table", "inet", NFT_TABLE])
+        .args(["-j", "list", "table", "inet", NFT_TABLE])
         .output()
-        .context("failed to run `nft -a list table inet mord`")?;
+        .context("failed to run `nft -j list table inet mord`")?;
     if !out.status.success() {
         return Ok(String::new());
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    Ok(parse_delete_lines(&text, app_id))
+    Ok(parse_delete_lines_json(&text, app_id))
 }
 
-fn parse_delete_lines(nft_listing: &str, app_id: Uuid) -> String {
+/// Typed JSON parser for deleting all nftables rules belonging to `app_id`.
+pub fn parse_delete_lines_json(nft_json: &str, app_id: Uuid) -> String {
+    let Ok(root) = serde_json::from_str::<NftListRoot>(nft_json) else {
+        return String::new();
+    };
     let simple = app_id.simple().to_string();
     let app_tag = format!("mord-app-{simple}");
     let tx_tag = format!("mord-tx-{simple}");
     let rx_tag = format!("mord-rx-{simple}");
 
-    let mut current_chain: Option<String> = None;
     let mut delete_script = String::new();
-
-    for line in nft_listing.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("chain ") {
-            current_chain = rest.split_whitespace().next().map(ToString::to_string);
-        } else if (trimmed.contains(&app_tag)
-            || trimmed.contains(&tx_tag)
-            || trimmed.contains(&rx_tag))
-            && let Some(ref chain) = current_chain
-            && let Some((_, handle_part)) = trimmed.rsplit_once("# handle ")
-            && let Ok(handle) = handle_part.trim().parse::<u64>()
+    for entry in root.nftables {
+        let Some(rule) = entry.rule else {
+            continue;
+        };
+        if let Some(ref c) = rule.comment
+            && (c == &app_tag || c == &tx_tag || c == &rx_tag)
         {
             delete_script.push_str(&format!(
-                "delete rule inet {NFT_TABLE} {chain} handle {handle}\n"
+                "delete rule inet {NFT_TABLE} {} handle {}\n",
+                rule.chain, rule.handle
             ));
         }
     }
     delete_script
 }
 
-/// Read live cumulative `(bytes_rx, bytes_tx)` counters for a managed app from nftables.
+/// Read live cumulative `(bytes_rx, bytes_tx)` counters for a managed app from nftables
+/// using the typed `nft -j` JSON API.
 pub fn read_app_traffic_counters(app_id: Uuid) -> Result<(u64, u64)> {
     let out = Command::new("nft")
-        .args(["list", "table", "inet", NFT_TABLE])
+        .args(["-j", "list", "table", "inet", NFT_TABLE])
         .output()
-        .context("failed to run `nft list table inet mord`")?;
+        .context("failed to run `nft -j list table inet mord`")?;
     if !out.status.success() {
         return Ok((0, 0));
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    Ok(parse_app_traffic_counters(&text, app_id))
+    Ok(parse_app_traffic_counters_json(&text, app_id))
 }
 
-/// Pure parser for nftables `counter packets P bytes B comment "mord-{rx,tx}-<uuid>"` lines.
-pub fn parse_app_traffic_counters(nft_listing: &str, app_id: Uuid) -> (u64, u64) {
+/// Typed JSON parser for nftables `counter { bytes }` expressions tagged `mord-{rx,tx}-<uuid>`.
+pub fn parse_app_traffic_counters_json(nft_json: &str, app_id: Uuid) -> (u64, u64) {
+    let Ok(root) = serde_json::from_str::<NftListRoot>(nft_json) else {
+        return (0, 0);
+    };
     let simple = app_id.simple().to_string();
     let rx_tag = format!("mord-rx-{simple}");
     let tx_tag = format!("mord-tx-{simple}");
     let mut rx_bytes = 0u64;
     let mut tx_bytes = 0u64;
 
-    for line in nft_listing.lines() {
-        let is_rx = line.contains(&rx_tag);
-        let is_tx = line.contains(&tx_tag);
+    for entry in root.nftables {
+        let Some(rule) = entry.rule else {
+            continue;
+        };
+        let Some(ref comment) = rule.comment else {
+            continue;
+        };
+        let is_rx = comment == &rx_tag;
+        let is_tx = comment == &tx_tag;
         if !is_rx && !is_tx {
             continue;
         }
-        if let Some(bytes) = extract_nft_counter_bytes(line) {
-            if is_rx {
-                rx_bytes = rx_bytes.saturating_add(bytes);
-            }
-            if is_tx {
-                tx_bytes = tx_bytes.saturating_add(bytes);
-            }
+        let bytes: u64 = rule
+            .expr
+            .iter()
+            .filter_map(|e| e.counter.as_ref().map(|c| c.bytes))
+            .sum();
+        if is_rx {
+            rx_bytes = rx_bytes.saturating_add(bytes);
+        }
+        if is_tx {
+            tx_bytes = tx_bytes.saturating_add(bytes);
         }
     }
     (rx_bytes, tx_bytes)
-}
-
-fn extract_nft_counter_bytes(line: &str) -> Option<u64> {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    for pair in tokens.windows(2) {
-        if pair[0] == "bytes"
-            && let Ok(val) = pair[1].parse::<u64>()
-        {
-            return Some(val);
-        }
-    }
-    None
 }
 
 /// A parsed established non-loopback TCP socket tuple owned by a PID inside a cgroup.
@@ -716,118 +985,183 @@ pub struct SocketTuple {
     pub remote_port: u16,
 }
 
-/// Sever all active non-loopback TCP sockets belonging to the given PIDs using Linux
-/// `ss -K` (`SOCK_DESTROY` netlink). Returns the number of sockets killed.
+/// Sever all active non-loopback TCP sockets belonging to the given PIDs directly via Linux
+/// `NETLINK_SOCK_DIAG` (`SOCK_DIAG_BY_FAMILY` + `SOCK_DESTROY`), with zero `ss` subprocesses.
+/// Returns the number of sockets destroyed.
 pub fn sever_cgroup_sockets(pids: &[u32]) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        sever_cgroup_sockets_netlink(pids)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pids;
+        0
+    }
+}
+
+/// Collect Linux socket inode numbers owned by `pids` directly from `/proc/<pid>/fd/*`.
+#[cfg(target_os = "linux")]
+fn collect_socket_inodes_for_pids(pids: &[u32]) -> HashSet<u32> {
+    let mut inodes = HashSet::new();
+    for &pid in pids {
+        let fd_dir = format!("/proc/{pid}/fd");
+        let Ok(entries) = std::fs::read_dir(fd_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if let Ok(target) = std::fs::read_link(entry.path())
+                && let Some(s) = target.to_str()
+                && let Some(rest) = s.strip_prefix("socket:[")
+                && let Some(num) = rest.strip_suffix(']')
+                && let Ok(inode) = num.parse::<u32>()
+            {
+                inodes.insert(inode);
+            }
+        }
+    }
+    inodes
+}
+
+#[cfg(target_os = "linux")]
+fn sever_cgroup_sockets_netlink(pids: &[u32]) -> usize {
+    use netlink_packet_core::{
+        NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST, NetlinkHeader, NetlinkMessage, NetlinkPayload,
+    };
+    use netlink_packet_sock_diag::{
+        SockDiagMessage,
+        constants::{AF_INET, AF_INET6, IPPROTO_TCP, SOCK_DESTROY},
+        inet::{ExtensionFlags, InetRequest, SocketId, StateFlags},
+    };
+    use netlink_sys::{Socket, SocketAddr as NetlinkAddr, protocols::NETLINK_SOCK_DIAG};
+
     if pids.is_empty() {
         return 0;
     }
-    let out = match Command::new("ss").args(["-Htpn"]).output() {
-        Ok(o) if o.status.success() => o,
-        _ => return 0,
+    let inodes = collect_socket_inodes_for_pids(pids);
+    if inodes.is_empty() {
+        return 0;
+    }
+
+    let Ok(mut sock) = Socket::new(NETLINK_SOCK_DIAG) else {
+        return 0;
     };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let tuples = parse_ss_tcp_sockets_for_pids(&text, pids);
+    if sock.bind_auto().is_err() || sock.connect(&NetlinkAddr::new(0, 0)).is_err() {
+        return 0;
+    }
+
+    let active_states = StateFlags::ESTABLISHED
+        | StateFlags::SYN_SENT
+        | StateFlags::SYN_RECV
+        | StateFlags::FIN_WAIT1
+        | StateFlags::FIN_WAIT2
+        | StateFlags::CLOSE_WAIT;
+
+    let mut targets: Vec<(u8, SocketId)> = Vec::new();
+    let mut seq = 1u32;
+
+    for family in [AF_INET, AF_INET6] {
+        let req = InetRequest {
+            family,
+            protocol: IPPROTO_TCP,
+            extensions: ExtensionFlags::empty(),
+            states: active_states,
+            socket_id: if family == AF_INET {
+                SocketId::new_v4()
+            } else {
+                SocketId::new_v6()
+            },
+        };
+        let mut header = NetlinkHeader::default();
+        header.flags = NLM_F_REQUEST | NLM_F_DUMP;
+        header.sequence_number = seq;
+        seq += 1;
+
+        let mut msg = NetlinkMessage::new(
+            header,
+            NetlinkPayload::from(SockDiagMessage::InetRequest(req)),
+        );
+        msg.finalize();
+
+        let mut tx_buf = vec![0u8; msg.header.length as usize];
+        msg.serialize(&mut tx_buf);
+        if sock.send(&tx_buf, 0).is_err() {
+            continue;
+        }
+
+        let mut rx_buf = vec![0u8; 16384];
+        'recv_loop: while let Ok(size) = sock.recv(&mut rx_buf, 0) {
+            if size == 0 {
+                break;
+            }
+            let mut offset = 0;
+            while offset < size {
+                let Ok(packet) =
+                    NetlinkMessage::<SockDiagMessage>::deserialize(&rx_buf[offset..size])
+                else {
+                    break 'recv_loop;
+                };
+                match packet.payload {
+                    NetlinkPayload::InnerMessage(SockDiagMessage::InetResponse(resp)) => {
+                        if inodes.contains(&resp.header.inode)
+                            && !resp.header.socket_id.source_address.is_loopback()
+                            && !resp.header.socket_id.destination_address.is_loopback()
+                        {
+                            targets.push((resp.header.family, resp.header.socket_id));
+                        }
+                    }
+                    NetlinkPayload::Done(_) | NetlinkPayload::Error(_) => break 'recv_loop,
+                    _ => {}
+                }
+                let pkt_len = packet.header.length as usize;
+                if pkt_len == 0 {
+                    break 'recv_loop;
+                }
+                offset += pkt_len;
+            }
+        }
+    }
+
+    // Issue kernel `SOCK_DESTROY` netlink messages directly for every matched socket.
     let mut killed = 0usize;
-    for t in tuples {
-        let local_fmt = format_ss_ip(t.local_ip);
-        let remote_fmt = format_ss_ip(t.remote_ip);
-        let status = Command::new("ss")
-            .args([
-                "-K",
-                "src",
-                &local_fmt,
-                "sport",
-                "=",
-                &format!(":{}", t.local_port),
-                "dst",
-                &remote_fmt,
-                "dport",
-                "=",
-                &format!(":{}", t.remote_port),
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        if matches!(status, Ok(s) if s.success()) {
+    let mut rx_buf = vec![0u8; 4096];
+    for (family, socket_id) in targets {
+        let req = InetRequest {
+            family,
+            protocol: IPPROTO_TCP,
+            extensions: ExtensionFlags::empty(),
+            states: StateFlags::all(),
+            socket_id,
+        };
+        let mut header = NetlinkHeader::default();
+        header.message_type = SOCK_DESTROY;
+        header.flags = NLM_F_REQUEST | NLM_F_ACK;
+        header.sequence_number = seq;
+        seq += 1;
+
+        let mut msg = NetlinkMessage::new(
+            header,
+            NetlinkPayload::from(SockDiagMessage::InetRequest(req)),
+        );
+        msg.finalize();
+        // Preserve `SOCK_DESTROY` message type (finalize sets `SOCK_DIAG_BY_FAMILY` on inner payload).
+        msg.header.message_type = SOCK_DESTROY;
+
+        let mut tx_buf = vec![0u8; msg.header.length as usize];
+        msg.serialize(&mut tx_buf);
+        if sock.send(&tx_buf, 0).is_err() {
+            continue;
+        }
+        if let Ok(size) = sock.recv(&mut rx_buf, 0)
+            && size > 0
+            && let Ok(ack) = NetlinkMessage::<SockDiagMessage>::deserialize(&rx_buf[..size])
+            && matches!(ack.payload, NetlinkPayload::Error(ref e) if e.code.is_none())
+        {
             killed += 1;
         }
     }
+
     killed
-}
-
-fn format_ss_ip(ip: IpAddr) -> String {
-    match ip {
-        IpAddr::V4(v4) => v4.to_string(),
-        IpAddr::V6(v6) => format!("[{v6}]"),
-    }
-}
-
-/// Parse `ss -Htpn` output and extract established non-loopback TCP tuples owned by `pids`.
-pub fn parse_ss_tcp_sockets_for_pids(ss_output: &str, pids: &[u32]) -> Vec<SocketTuple> {
-    let pid_set: HashSet<u32> = pids.iter().copied().collect();
-    let mut tuples = Vec::new();
-
-    for line in ss_output.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 6 {
-            continue;
-        }
-        // Columns: State Recv-Q Send-Q Local-Addr:Port Peer-Addr:Port Process
-        let state = cols[0];
-        if state == "LISTEN" {
-            continue;
-        }
-        let process_col = cols[5..].join(" ");
-        let owned = extract_pids_from_ss_users(&process_col)
-            .into_iter()
-            .any(|p| pid_set.contains(&p));
-        if !owned {
-            continue;
-        }
-        let Some((local_ip, local_port)) = parse_ss_endpoint(cols[3]) else {
-            continue;
-        };
-        let Some((remote_ip, remote_port)) = parse_ss_endpoint(cols[4]) else {
-            continue;
-        };
-        if remote_ip.is_loopback() || local_ip.is_loopback() {
-            continue;
-        }
-        tuples.push(SocketTuple {
-            local_ip,
-            local_port,
-            remote_ip,
-            remote_port,
-        });
-    }
-    tuples
-}
-
-fn extract_pids_from_ss_users(s: &str) -> Vec<u32> {
-    let mut pids = Vec::new();
-    let mut rest = s;
-    while let Some(idx) = rest.find("pid=") {
-        let after = &rest[idx + 4..];
-        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(pid) = digits.parse::<u32>() {
-            pids.push(pid);
-        }
-        rest = after;
-    }
-    pids
-}
-
-fn parse_ss_endpoint(raw: &str) -> Option<(IpAddr, u16)> {
-    let (host, port_s) = raw.rsplit_once(':')?;
-    let port: u16 = port_s.parse().ok()?;
-    let cleaned = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .split('%')
-        .next()?;
-    let ip: IpAddr = cleaned.parse().ok()?;
-    Some((ip, port))
 }
 
 fn enable_loose_rp_filter(iface: &str) {
@@ -1015,41 +1349,42 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_nft_counters_and_delete_handles() {
+    fn test_parse_nft_json_counters_and_delete_handles() {
         let app_id = Uuid::nil();
-        let sample = r#"table inet mord {
-    chain filter_output {
-        socket cgroupv2 level 2 "mord.slice/mord-000000000000.scope" ip daddr 172.17.0.0/16 counter packets 4 bytes 512 accept comment "mord-tx-00000000000000000000000000000000" # handle 12
-        socket cgroupv2 level 2 "mord.slice/mord-000000000000.scope" oifname != "lo" counter packets 10 bytes 2048 comment "mord-tx-00000000000000000000000000000000" # handle 14
-    }
-    chain filter_input {
-        socket cgroupv2 level 2 "mord.slice/mord-000000000000.scope" iifname != "lo" counter packets 8 bytes 4096 comment "mord-rx-00000000000000000000000000000000" # handle 19
-    }
-}"#;
-        let (rx, tx) = parse_app_traffic_counters(sample, app_id);
+        let sample = r#"{
+            "nftables": [
+                { "metainfo": { "version": "1.0.9" } },
+                { "rule": {
+                    "family": "inet", "table": "mord", "chain": "filter_output", "handle": 12,
+                    "comment": "mord-tx-00000000000000000000000000000000",
+                    "expr": [
+                        { "counter": { "packets": 4, "bytes": 512 } },
+                        { "accept": null }
+                    ]
+                }},
+                { "rule": {
+                    "family": "inet", "table": "mord", "chain": "filter_output", "handle": 14,
+                    "comment": "mord-tx-00000000000000000000000000000000",
+                    "expr": [
+                        { "counter": { "packets": 10, "bytes": 2048 } }
+                    ]
+                }},
+                { "rule": {
+                    "family": "inet", "table": "mord", "chain": "filter_input", "handle": 19,
+                    "comment": "mord-rx-00000000000000000000000000000000",
+                    "expr": [
+                        { "counter": { "packets": 8, "bytes": 4096 } }
+                    ]
+                }}
+            ]
+        }"#;
+        let (rx, tx) = parse_app_traffic_counters_json(sample, app_id);
         assert_eq!(rx, 4096);
         assert_eq!(tx, 2560);
 
-        let deletes = parse_delete_lines(sample, app_id);
+        let deletes = parse_delete_lines_json(sample, app_id);
         assert!(deletes.contains("delete rule inet mord filter_output handle 12"));
         assert!(deletes.contains("delete rule inet mord filter_output handle 14"));
         assert!(deletes.contains("delete rule inet mord filter_input handle 19"));
-    }
-
-    #[test]
-    fn test_parse_ss_tcp_sockets_for_pids() {
-        let sample = "\
-ESTAB 0 0 10.8.0.2:44312 1.1.1.1:443 users:((\"curl\",pid=1234,fd=5))
-ESTAB 0 0 127.0.0.1:51234 127.0.0.1:8080 users:((\"curl\",pid=1234,fd=6))
-LISTEN 0 128 0.0.0.0:9000 0.0.0.0:* users:((\"node\",pid=1234,fd=7))
-ESTAB 0 0 [2001:db8::2]:55111 [2001:db8::1]:443 users:((\"firefox\",pid=5678,fd=22))
-ESTAB 0 0 10.8.0.2:55112 9.9.9.9:443 users:((\"other\",pid=9999,fd=9))
-";
-        let tuples = parse_ss_tcp_sockets_for_pids(sample, &[1234, 5678]);
-        assert_eq!(tuples.len(), 2);
-        assert_eq!(tuples[0].remote_ip, "1.1.1.1".parse::<IpAddr>().unwrap());
-        assert_eq!(tuples[0].remote_port, 443);
-        assert_eq!(tuples[1].remote_ip, "2001:db8::1".parse::<IpAddr>().unwrap());
-        assert_eq!(tuples[1].local_port, 55111);
     }
 }

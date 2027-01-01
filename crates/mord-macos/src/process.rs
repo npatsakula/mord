@@ -323,6 +323,7 @@ pub fn inspect_pid_status(pid: u32) -> AppStatus {
 }
 
 /// Returns true if the process with `pid` currently exists and is not a zombie.
+/// Uses native OS process queries via `sysinfo` (macOS `libproc` / Linux `/proc`) with zero `ps` subprocesses.
 pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -337,31 +338,43 @@ pub fn is_pid_alive(pid: u32) -> bool {
         return false;
     }
 
-    // Check for zombie state (`Z`)
-    if let Ok(out) = Command::new("ps")
-        .args(["-o", "state=", "-p", &pid.to_string()])
-        .output()
-        && out.status.success()
-    {
-        let st = String::from_utf8_lossy(&out.stdout);
-        let trimmed = st.trim();
-        if trimmed.is_empty() || trimmed.starts_with('Z') {
-            return false;
-        }
+    let mut sys = sysinfo::System::new();
+    let spid = sysinfo::Pid::from_u32(pid);
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[spid]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+    match sys.process(spid) {
+        Some(proc_info) => !matches!(
+            proc_info.status(),
+            sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+        ),
+        None => false,
     }
-    true
 }
 
-/// Discover all live descendant PIDs of `root_pid` (e.g. browser/Electron helper processes).
+/// Discover all live descendant PIDs of `root_pid` (e.g. browser/Electron helper processes)
+/// using native OS process enumeration via `sysinfo` (zero `ps` subprocess spawning).
 pub fn list_descendant_pids(root_pid: u32) -> Vec<u32> {
-    let Ok(out) = Command::new("ps").args(["-eo", "pid=,ppid="]).output() else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&pid, proc_info) in sys.processes() {
+        if let Some(ppid) = proc_info.parent() {
+            children_map
+                .entry(ppid.as_u32())
+                .or_default()
+                .push(pid.as_u32());
+        }
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_descendant_pids(&text, root_pid)
+
+    collect_descendants_from_map(&children_map, root_pid)
 }
 
 pub fn parse_descendant_pids(ps_output: &str, root_pid: u32) -> Vec<u32> {
@@ -374,7 +387,10 @@ pub fn parse_descendant_pids(ps_output: &str, root_pid: u32) -> Vec<u32> {
             children_map.entry(ppid).or_default().push(pid);
         }
     }
+    collect_descendants_from_map(&children_map, root_pid)
+}
 
+fn collect_descendants_from_map(children_map: &HashMap<u32, Vec<u32>>, root_pid: u32) -> Vec<u32> {
     let mut result = Vec::new();
     let mut queue = VecDeque::new();
     queue.push_back(root_pid);

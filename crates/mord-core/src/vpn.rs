@@ -1,5 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -165,14 +166,7 @@ pub fn discover_vpn_integrations() -> Vec<VpnIntegration> {
 
     #[cfg(target_os = "linux")]
     {
-        if let Ok(out) = Command::new("nmcli")
-            .args(["-t", "-f", "UUID,NAME,TYPE,DEVICE,STATE", "connection", "show"])
-            .output()
-            && out.status.success()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            items.extend(parse_nmcli_vpn_connections(&text));
-        }
+        items.extend(discover_linux_nm_vpn_dbus());
     }
 
     // Also detect installed desktop VPN apps (like AmneziaVPN.app, WireGuard.app, Tailscale.app)
@@ -267,31 +261,282 @@ pub fn discover_wg_socket_interfaces() -> Vec<(String, VpnProvider)> {
     found
 }
 
-/// Query macOS SystemConfiguration (`scutil`) for `State:/Network/Service/<UUID>/IPv4`
-/// to find the active `InterfaceName` (e.g. `utun5`) owned by a `scutil --nc` VPN service.
+/// Run a synchronous `zbus::blocking` D-Bus call safely even when invoked from inside
+/// an active Tokio runtime (`current_thread` or `multi_thread`).
+#[cfg(target_os = "linux")]
+fn run_outside_tokio<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(f)
+            .join()
+            .expect("background Linux D-Bus thread panicked")
+    } else {
+        f()
+    }
+}
+
+/// Discover Linux NetworkManager VPN & WireGuard profiles directly via `zbus` D-Bus
+/// (`org.freedesktop.NetworkManager`), with zero `nmcli` subprocess spawning.
+#[cfg(target_os = "linux")]
+fn discover_linux_nm_vpn_dbus() -> Vec<VpnIntegration> {
+    run_outside_tokio(discover_linux_nm_vpn_dbus_inner)
+}
+
+#[cfg(target_os = "linux")]
+fn discover_linux_nm_vpn_dbus_inner() -> Vec<VpnIntegration> {
+    use std::collections::HashMap;
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+
+    let Ok(conn) = zbus::blocking::Connection::system() else {
+        return Vec::new();
+    };
+    let Ok(nm) = zbus::blocking::Proxy::new(
+        &conn,
+        "org.freedesktop.NetworkManager",
+        "/org/freedesktop/NetworkManager",
+        "org.freedesktop.NetworkManager",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(settings) = zbus::blocking::Proxy::new(
+        &conn,
+        "org.freedesktop.NetworkManager",
+        "/org/freedesktop/NetworkManager/Settings",
+        "org.freedesktop.NetworkManager.Settings",
+    ) else {
+        return Vec::new();
+    };
+
+    // Map active connection UUID -> (connected, device_interface)
+    let mut active_by_uuid: HashMap<String, (bool, Option<String>)> = HashMap::new();
+    if let Ok(active_paths) = nm.get_property::<Vec<OwnedObjectPath>>("ActiveConnections") {
+        for ap in active_paths {
+            let Ok(ac) = zbus::blocking::Proxy::new(
+                &conn,
+                "org.freedesktop.NetworkManager",
+                ap.as_str(),
+                "org.freedesktop.NetworkManager.Connection.Active",
+            ) else {
+                continue;
+            };
+            let Ok(uuid) = ac.get_property::<String>("Uuid") else {
+                continue;
+            };
+            let state = ac.get_property::<u32>("State").unwrap_or(0);
+            // NM_ACTIVE_CONNECTION_STATE_ACTIVATED = 2
+            let activated = state == 2;
+            let mut iface: Option<String> = None;
+            if let Ok(devices) = ac.get_property::<Vec<OwnedObjectPath>>("Devices") {
+                for dev_path in devices {
+                    if let Ok(dev) = zbus::blocking::Proxy::new(
+                        &conn,
+                        "org.freedesktop.NetworkManager",
+                        dev_path.as_str(),
+                        "org.freedesktop.NetworkManager.Device",
+                    ) && let Ok(ifn) = dev.get_property::<String>("Interface")
+                        && !ifn.is_empty()
+                    {
+                        iface = Some(ifn);
+                        break;
+                    }
+                }
+            }
+            active_by_uuid.insert(uuid, (activated, iface));
+        }
+    }
+
+    let Ok(conn_paths) = settings.call::<_, _, Vec<OwnedObjectPath>>("ListConnections", &()) else {
+        return Vec::new();
+    };
+
+    let mut result = Vec::new();
+    for cp in conn_paths {
+        let Ok(cproxy) = zbus::blocking::Proxy::new(
+            &conn,
+            "org.freedesktop.NetworkManager",
+            cp.as_str(),
+            "org.freedesktop.NetworkManager.Settings.Connection",
+        ) else {
+            continue;
+        };
+        let Ok(cfg) = cproxy
+            .call::<_, _, HashMap<String, HashMap<String, OwnedValue>>>("GetSettings", &())
+        else {
+            continue;
+        };
+        let Some(conn_sec) = cfg.get("connection") else {
+            continue;
+        };
+        let get_str = |key: &str| -> Option<String> {
+            conn_sec
+                .get(key)
+                .and_then(|v| <&str>::try_from(v).ok())
+                .map(ToString::to_string)
+        };
+        let Some(kind) = get_str("type") else {
+            continue;
+        };
+        let is_vpn = matches!(kind.as_str(), "vpn" | "wireguard" | "tun");
+        if !is_vpn {
+            continue;
+        }
+        let Some(uuid) = get_str("uuid") else {
+            continue;
+        };
+        let Some(name) = get_str("id") else {
+            continue;
+        };
+
+        let (connected, interface) = active_by_uuid
+            .get(&uuid)
+            .cloned()
+            .unwrap_or((false, None));
+
+        let vpn_service_type = cfg
+            .get("vpn")
+            .and_then(|s| s.get("service-type"))
+            .and_then(|v| <&str>::try_from(v).ok())
+            .unwrap_or("");
+        let provider = VpnProvider::from_hint(&format!("{name} {kind} {vpn_service_type}"))
+            .unwrap_or(if kind == "wireguard" {
+                VpnProvider::WireGuard
+            } else {
+                VpnProvider::Generic
+            });
+
+        result.push(VpnIntegration {
+            id: uuid,
+            name: name.clone(),
+            provider,
+            connected,
+            status_text: if connected {
+                "Connected".into()
+            } else {
+                "Disconnected".into()
+            },
+            interface,
+            control: VpnControlKind::LinuxNmcli {
+                connection_name: name,
+            },
+        });
+    }
+
+    result
+}
+
+/// Activate or deactivate a Linux NetworkManager VPN profile directly over `zbus` D-Bus.
+#[cfg(target_os = "linux")]
+fn toggle_linux_nm_vpn_dbus(connection_name: &str, connect: bool) -> Result<()> {
+    let name = connection_name.to_string();
+    run_outside_tokio(move || toggle_linux_nm_vpn_dbus_inner(&name, connect))
+}
+
+#[cfg(target_os = "linux")]
+fn toggle_linux_nm_vpn_dbus_inner(connection_name: &str, connect: bool) -> Result<()> {
+    use std::collections::HashMap;
+    use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
+
+    let conn = zbus::blocking::Connection::system()
+        .context("failed to connect to Linux system D-Bus for NetworkManager")?;
+    let nm = zbus::blocking::Proxy::new(
+        &conn,
+        "org.freedesktop.NetworkManager",
+        "/org/freedesktop/NetworkManager",
+        "org.freedesktop.NetworkManager",
+    )?;
+
+    if connect {
+        let settings = zbus::blocking::Proxy::new(
+            &conn,
+            "org.freedesktop.NetworkManager",
+            "/org/freedesktop/NetworkManager/Settings",
+            "org.freedesktop.NetworkManager.Settings",
+        )?;
+        let conn_paths: Vec<OwnedObjectPath> = settings.call("ListConnections", &())?;
+        let mut target_path: Option<OwnedObjectPath> = None;
+        for cp in conn_paths {
+            let Ok(cproxy) = zbus::blocking::Proxy::new(
+                &conn,
+                "org.freedesktop.NetworkManager",
+                cp.as_str(),
+                "org.freedesktop.NetworkManager.Settings.Connection",
+            ) else {
+                continue;
+            };
+            if let Ok(cfg) = cproxy
+                .call::<_, _, HashMap<String, HashMap<String, OwnedValue>>>("GetSettings", &())
+                && let Some(sec) = cfg.get("connection")
+            {
+                let id_match = sec
+                    .get("id")
+                    .and_then(|v| <&str>::try_from(v).ok())
+                    .is_some_and(|s| s == connection_name);
+                let uuid_match = sec
+                    .get("uuid")
+                    .and_then(|v| <&str>::try_from(v).ok())
+                    .is_some_and(|s| s == connection_name);
+                if id_match || uuid_match {
+                    target_path = Some(cp.clone());
+                    break;
+                }
+            }
+        }
+        let target = target_path.with_context(|| {
+            format!("NetworkManager connection `{connection_name}` not found on D-Bus")
+        })?;
+        let root = ObjectPath::try_from("/")?;
+        let _: OwnedObjectPath =
+            nm.call("ActivateConnection", &(target.as_ref(), &root, &root))?;
+    } else {
+        let active_paths: Vec<OwnedObjectPath> = nm.get_property("ActiveConnections")?;
+        let mut target_active: Option<OwnedObjectPath> = None;
+        for ap in active_paths {
+            let Ok(ac) = zbus::blocking::Proxy::new(
+                &conn,
+                "org.freedesktop.NetworkManager",
+                ap.as_str(),
+                "org.freedesktop.NetworkManager.Connection.Active",
+            ) else {
+                continue;
+            };
+            let id_match = ac
+                .get_property::<String>("Id")
+                .is_ok_and(|s| s == connection_name);
+            let uuid_match = ac
+                .get_property::<String>("Uuid")
+                .is_ok_and(|s| s == connection_name);
+            if id_match || uuid_match {
+                target_active = Some(ap.clone());
+                break;
+            }
+        }
+        if let Some(active) = target_active {
+            let _: () = nm.call("DeactivateConnection", &(active.as_ref(),))?;
+        }
+    }
+    Ok(())
+}
+
+/// Query macOS SystemConfiguration (`SCDynamicStore`) directly for
+/// `State:/Network/Service/<UUID>/IPv4` -> `InterfaceName` (e.g. `utun5`) with zero `scutil` subprocess.
 #[cfg(target_os = "macos")]
 fn resolve_macos_scutil_service_interface(service_id: &str) -> Option<String> {
-    use std::io::Write;
-    use std::process::Stdio;
+    use system_configuration::core_foundation::base::{CFType, TCFType};
+    use system_configuration::core_foundation::dictionary::CFDictionary;
+    use system_configuration::core_foundation::string::CFString;
+    use system_configuration::dynamic_store::SCDynamicStoreBuilder;
 
     if service_id.is_empty() {
         return None;
     }
-    let mut child = Command::new("scutil")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = writeln!(stdin, "show State:/Network/Service/{service_id}/IPv4");
-    }
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_scutil_interface_name(&text)
+    let store = SCDynamicStoreBuilder::new("io.mord.vpn-discovery").build();
+    let key = format!("State:/Network/Service/{service_id}/IPv4");
+    let plist = store.get(key.as_str())?;
+    let dict = plist.downcast::<CFDictionary>()?;
+    let iface_key = CFString::new("InterfaceName");
+    let val_ptr = dict.find(iface_key.as_CFTypeRef())?;
+    let val = unsafe { CFType::wrap_under_get_rule(*val_ptr) };
+    let iface = val.downcast::<CFString>()?.to_string();
+    (!iface.is_empty()).then_some(iface)
 }
 
 /// Extract `InterfaceName : <iface>` from `scutil` dictionary output.
@@ -314,57 +559,51 @@ pub fn parse_scutil_interface_name(output: &str) -> Option<String> {
 pub fn toggle_vpn_integration(item: &VpnIntegration, connect: bool) -> Result<String> {
     match &item.control {
         VpnControlKind::MacOsScutil { service_name } => {
-            let action = if connect { "start" } else { "stop" };
-            let out = Command::new("scutil")
-                .args(["--nc", action, service_name])
-                .output()
-                .with_context(|| format!("failed to execute `scutil --nc {action}`"))?;
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr);
-                bail!("scutil --nc {action} \"{service_name}\" failed: {}", err.trim());
-            }
-            Ok(format!(
-                "{} {} ({})",
-                if connect { "Started" } else { "Stopped" },
-                item.name,
-                item.provider.display_name()
-            ))
-        }
-        VpnControlKind::LinuxNmcli { connection_name } => {
-            let action = if connect { "up" } else { "down" };
-            let out = Command::new("nmcli")
-                .args(["connection", action, connection_name])
-                .output()
-                .with_context(|| format!("failed to execute `nmcli connection {action}`"))?;
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr);
-                bail!("nmcli connection {action} \"{connection_name}\" failed: {}", err.trim());
-            }
-            Ok(format!(
-                "{} {} ({})",
-                if connect { "Connected" } else { "Disconnected" },
-                item.name,
-                item.provider.display_name()
-            ))
-        }
-        VpnControlKind::ClientApp { app_path } => {
             #[cfg(target_os = "macos")]
             {
-                Command::new("open")
-                    .arg(app_path)
-                    .spawn()
-                    .with_context(|| format!("failed to open {}", app_path.display()))?;
+                let action = if connect { "start" } else { "stop" };
+                let out = Command::new("scutil")
+                    .args(["--nc", action, service_name])
+                    .output()
+                    .with_context(|| format!("failed to execute `scutil --nc {action}`"))?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    bail!("scutil --nc {action} \"{service_name}\" failed: {}", err.trim());
+                }
+                Ok(format!(
+                    "{} {} ({})",
+                    if connect { "Started" } else { "Stopped" },
+                    item.name,
+                    item.provider.display_name()
+                ))
             }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (service_name, connect);
+                bail!("macOS NetworkExtension control is only available on macOS")
+            }
+        }
+        VpnControlKind::LinuxNmcli { connection_name } => {
             #[cfg(target_os = "linux")]
             {
-                let _ = Command::new("gtk-launch")
-                    .arg(
-                        app_path
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                    )
-                    .spawn();
+                toggle_linux_nm_vpn_dbus(connection_name, connect)?;
+                Ok(format!(
+                    "{} {} ({})",
+                    if connect { "Connected" } else { "Disconnected" },
+                    item.name,
+                    item.provider.display_name()
+                ))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (connection_name, connect);
+                bail!("NetworkManager VPN control is only supported on Linux")
+            }
+        }
+        VpnControlKind::ClientApp { app_path } => {
+            if !app_path.as_os_str().is_empty() {
+                open::that_detached(app_path)
+                    .with_context(|| format!("failed to open {}", app_path.display()))?;
             }
             Ok(format!("Opened {}", item.name))
         }
@@ -464,14 +703,16 @@ fn is_vpn_client_running(provider: VpnProvider) -> bool {
         VpnProvider::Ipsec | VpnProvider::Generic => return false,
     };
 
-    let Ok(out) = Command::new("ps").args(["-axo", "comm="]).output() else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-    needles.iter().any(|n| text.contains(n))
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+    sys.processes().values().any(|proc_info| {
+        let name = proc_info.name().to_string_lossy().to_ascii_lowercase();
+        needles.iter().any(|n| name.contains(n))
+    })
 }
 
 /// Parse macOS `scutil --nc list` output into structured `VpnIntegration` entries.

@@ -246,21 +246,20 @@ pub fn detect_wg_binary_with_source(provider: VpnProvider) -> TunnelHelperStatus
         }
     }
 
-    for name in names {
-        if let Ok(out) = Command::new("which").arg(name).output()
-            && out.status.success()
-        {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let path = PathBuf::from(&p);
-            if !p.is_empty() && is_executable_file(&path) {
-                return TunnelHelperStatus {
-                    available: true,
-                    source: TunnelHelperSource::SystemInstalled,
-                    binary_name: (*name).to_string(),
-                    path: Some(path),
-                    managed_dir,
-                    asset_name,
-                };
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for name in names {
+            for dir in std::env::split_paths(&path_env) {
+                let candidate = dir.join(name);
+                if is_executable_file(&candidate) {
+                    return TunnelHelperStatus {
+                        available: true,
+                        source: TunnelHelperSource::SystemInstalled,
+                        binary_name: (*name).to_string(),
+                        path: Some(candidate),
+                        managed_dir,
+                        asset_name,
+                    };
+                }
             }
         }
     }

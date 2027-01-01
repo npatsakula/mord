@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::process::Command;
 
 use anyhow::{Context, Result};
 
@@ -267,24 +266,12 @@ fn read_getifaddrs() -> Result<BTreeMap<String, NetworkInterface>> {
 fn discover_per_interface_dns() -> HashMap<String, InterfaceDnsInfo> {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = Command::new("scutil").arg("--dns").output()
-            && out.status.success()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            return parse_scutil_dns(&text);
-        }
-        HashMap::new()
+        discover_macos_dns_dynamic_store()
     }
 
     #[cfg(target_os = "linux")]
     {
-        if let Ok(out) = Command::new("resolvectl").arg("status").output()
-            && out.status.success()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            return parse_resolvectl_status(&text);
-        }
-        HashMap::new()
+        discover_linux_dns_dbus()
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -293,41 +280,561 @@ fn discover_per_interface_dns() -> HashMap<String, InterfaceDnsInfo> {
     }
 }
 
+/// Query macOS SystemConfiguration (`SCDynamicStore`) directly for per-interface DNS
+/// servers and search domains without spawning `scutil --dns`.
+#[cfg(target_os = "macos")]
+fn discover_macos_dns_dynamic_store() -> HashMap<String, InterfaceDnsInfo> {
+    use system_configuration::core_foundation::array::CFArray;
+    use system_configuration::core_foundation::base::{CFType, TCFType};
+    use system_configuration::core_foundation::dictionary::CFDictionary;
+    use system_configuration::core_foundation::string::CFString;
+    use system_configuration::dynamic_store::SCDynamicStoreBuilder;
+
+    fn dict_get_string(dict: &CFDictionary, key: &str) -> Option<String> {
+        let k = CFString::new(key);
+        let ptr = dict.find(k.as_CFTypeRef())?;
+        let val = unsafe { CFType::wrap_under_get_rule(*ptr) };
+        val.downcast::<CFString>().map(|s| s.to_string())
+    }
+
+    fn dict_get_string_array(dict: &CFDictionary, key: &str) -> Vec<String> {
+        let k = CFString::new(key);
+        let Some(ptr) = dict.find(k.as_CFTypeRef()) else {
+            return Vec::new();
+        };
+        let val = unsafe { CFType::wrap_under_get_rule(*ptr) };
+        let Some(arr) = val.downcast::<CFArray>() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(arr.len() as usize);
+        for item_ptr in arr.iter() {
+            let item = unsafe { CFType::wrap_under_get_rule(*item_ptr) };
+            if let Some(s) = item.downcast::<CFString>() {
+                let txt = s.to_string();
+                if !txt.trim().is_empty() {
+                    out.push(txt);
+                }
+            }
+        }
+        out
+    }
+
+    fn parse_dns_dict(dict: &CFDictionary) -> (Vec<IpAddr>, Vec<String>) {
+        let servers = dict_get_string_array(dict, "ServerAddresses")
+            .into_iter()
+            .filter_map(|s| s.parse::<IpAddr>().ok())
+            .collect();
+        let mut domains = dict_get_string_array(dict, "SearchDomains");
+        for d in dict_get_string_array(dict, "SupplementalMatchDomains") {
+            if !domains.iter().any(|x| x.eq_ignore_ascii_case(&d)) {
+                domains.push(d);
+            }
+        }
+        if let Some(dom) = dict_get_string(dict, "DomainName")
+            && !dom.trim().is_empty()
+            && !domains.iter().any(|x| x.eq_ignore_ascii_case(&dom))
+        {
+            domains.push(dom);
+        }
+        (servers, domains)
+    }
+
+    let mut result: HashMap<String, InterfaceDnsInfo> = HashMap::new();
+    let store = SCDynamicStoreBuilder::new("io.mord.dns-discovery").build();
+
+    // 1. Per-service scoped DNS (`State:/Network/Service/<UUID>/DNS` -> InterfaceName)
+    if let Some(keys) = store.get_keys("State:/Network/Service/[^/]+/DNS") {
+        for key in keys.iter() {
+            let key_str = key.to_string();
+            let Some(service_prefix) = key_str.strip_suffix("/DNS") else {
+                continue;
+            };
+            let Some(dns_dict) = store
+                .get(key_str.as_str())
+                .and_then(|p| p.downcast::<CFDictionary>())
+            else {
+                continue;
+            };
+            let iface = store
+                .get(format!("{service_prefix}/IPv4").as_str())
+                .and_then(|p| p.downcast::<CFDictionary>())
+                .and_then(|d| dict_get_string(&d, "InterfaceName"))
+                .or_else(|| {
+                    store
+                        .get(format!("{service_prefix}/IPv6").as_str())
+                        .and_then(|p| p.downcast::<CFDictionary>())
+                        .and_then(|d| dict_get_string(&d, "InterfaceName"))
+                });
+            let Some(ifname) = iface else {
+                continue;
+            };
+            let (servers, domains) = parse_dns_dict(&dns_dict);
+            let entry = result.entry(ifname).or_default();
+            for s in servers {
+                if !entry.servers.contains(&s) {
+                    entry.servers.push(s);
+                }
+            }
+            for d in domains {
+                if !entry.domains.iter().any(|x| x.eq_ignore_ascii_case(&d)) {
+                    entry.domains.push(d);
+                }
+            }
+        }
+    }
+
+    // 2. Global DNS (`State:/Network/Global/DNS`) mapped to `PrimaryInterface` + `__global__`
+    if let Some(global_dns) = store
+        .get("State:/Network/Global/DNS")
+        .and_then(|p| p.downcast::<CFDictionary>())
+    {
+        let (servers, domains) = parse_dns_dict(&global_dns);
+        if !servers.is_empty() || !domains.is_empty() {
+            let global_entry = result.entry("__global__".to_string()).or_default();
+            for s in &servers {
+                if !global_entry.servers.contains(s) {
+                    global_entry.servers.push(*s);
+                }
+            }
+            for d in &domains {
+                if !global_entry.domains.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                    global_entry.domains.push(d.clone());
+                }
+            }
+
+            if let Some(primary_iface) = store
+                .get("State:/Network/Global/IPv4")
+                .and_then(|p| p.downcast::<CFDictionary>())
+                .and_then(|d| dict_get_string(&d, "PrimaryInterface"))
+            {
+                let entry = result.entry(primary_iface).or_default();
+                if entry.servers.is_empty() {
+                    entry.servers = servers;
+                }
+                if entry.domains.is_empty() {
+                    entry.domains = domains;
+                }
+            }
+        }
+    }
+
+    result
+}
+
+/// Helper that runs a synchronous D-Bus / netlink block safely even when called from
+/// inside an active Tokio runtime (`current_thread` or `multi_thread`).
+#[cfg(target_os = "linux")]
+fn run_outside_tokio<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(f)
+            .join()
+            .expect("background Linux OS query thread panicked")
+    } else {
+        f()
+    }
+}
+
+/// Query systemd-resolved per-interface DNS servers and routing domains directly over
+/// D-Bus (`org.freedesktop.resolve1.Manager` `DNS` and `Domains` properties), with
+/// zero `resolvectl` subprocess spawning.
+#[cfg(target_os = "linux")]
+fn discover_linux_dns_dbus() -> HashMap<String, InterfaceDnsInfo> {
+    run_outside_tokio(discover_linux_dns_dbus_inner)
+}
+
+#[cfg(target_os = "linux")]
+fn discover_linux_dns_dbus_inner() -> HashMap<String, InterfaceDnsInfo> {
+    let mut result: HashMap<String, InterfaceDnsInfo> = HashMap::new();
+    let Ok(conn) = zbus::blocking::Connection::system() else {
+        return result;
+    };
+    let Ok(proxy) = zbus::blocking::Proxy::new(
+        &conn,
+        "org.freedesktop.resolve1",
+        "/org/freedesktop/resolve1",
+        "org.freedesktop.resolve1.Manager",
+    ) else {
+        return result;
+    };
+
+    // Helper: map Linux ifindex -> interface name via libc::if_indextoname
+    let ifindex_to_name = |idx: i32| -> Option<String> {
+        if idx <= 0 {
+            return None;
+        }
+        let mut buf = [0u8; libc::IF_NAMESIZE];
+        let ptr = unsafe { libc::if_indextoname(idx as u32, buf.as_mut_ptr().cast()) };
+        if ptr.is_null() {
+            return None;
+        }
+        let cstr = unsafe { CStr::from_ptr(ptr) };
+        Some(cstr.to_string_lossy().into_owned())
+    };
+
+    // Property `DNS`: `a(iiay)` -> Vec<(ifindex, family, ip_bytes)>
+    if let Ok(entries) = proxy.get_property::<Vec<(i32, i32, Vec<u8>)>>("DNS") {
+        for (ifindex, family, bytes) in entries {
+            let Some(ifname) = ifindex_to_name(ifindex) else {
+                continue;
+            };
+            let ip = match (family, bytes.len()) {
+                (f, 4) if f == libc::AF_INET => {
+                    let arr: [u8; 4] = [bytes[0], bytes[1], bytes[2], bytes[3]];
+                    Some(IpAddr::V4(Ipv4Addr::from(arr)))
+                }
+                (f, 16) if f == libc::AF_INET6 => {
+                    let mut arr = [0u8; 16];
+                    arr.copy_from_slice(&bytes);
+                    Some(IpAddr::V6(Ipv6Addr::from(arr)))
+                }
+                _ => None,
+            };
+            if let Some(ip) = ip {
+                let info = result.entry(ifname).or_default();
+                if !info.servers.contains(&ip) {
+                    info.servers.push(ip);
+                }
+            }
+        }
+    }
+
+    // Property `Domains`: `a(isb)` -> Vec<(ifindex, domain, routing_only)>
+    if let Ok(domains) = proxy.get_property::<Vec<(i32, String, bool)>>("Domains") {
+        for (ifindex, domain, _routing_only) in domains {
+            let Some(ifname) = ifindex_to_name(ifindex) else {
+                continue;
+            };
+            let clean = domain.trim_start_matches('~').trim().to_string();
+            if !clean.is_empty() {
+                let info = result.entry(ifname).or_default();
+                if !info.domains.iter().any(|d| d.eq_ignore_ascii_case(&clean)) {
+                    info.domains.push(clean);
+                }
+            }
+        }
+    }
+
+    result
+}
+
 fn discover_interface_routing() -> (HashMap<String, IpAddr>, HashMap<String, RouteScope>) {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = Command::new("netstat").args(["-rn", "-f", "inet"]).output()
-            && out.status.success()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            return (
-                parse_macos_netstat_gateways(&text),
-                parse_macos_netstat_route_scopes(&text),
-            );
-        }
-        (HashMap::new(), HashMap::new())
+        discover_macos_routing_pf_route()
     }
 
     #[cfg(target_os = "linux")]
     {
-        if let Ok(out) = Command::new("ip")
-            .args(["-4", "route", "show", "table", "all"])
-            .output()
-            && out.status.success()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            return (
-                parse_linux_ip_route_gateways(&text),
-                parse_linux_ip_route_scopes(&text),
-            );
-        }
-        (HashMap::new(), HashMap::new())
+        discover_linux_routing_rtnetlink()
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         (HashMap::new(), HashMap::new())
     }
+}
+
+/// Read macOS IPv4 routing table directly from the kernel via BSD `PF_ROUTE` `sysctl`
+/// (`CTL_NET / PF_ROUTE / AF_INET / NET_RT_DUMP2`), classifying `FullTunnel`,
+/// `ScopedDefault` (`RTF_IFSCOPE`), and `SplitTunnel` with zero `netstat` subprocesses.
+#[cfg(target_os = "macos")]
+fn discover_macos_routing_pf_route() -> (HashMap<String, IpAddr>, HashMap<String, RouteScope>) {
+    const NET_RT_DUMP2: libc::c_int = 7;
+    const RTF_UP: i32 = 0x1;
+    const RTF_GATEWAY: i32 = 0x2;
+    const RTF_IFSCOPE: i32 = 0x0100_0000;
+    const RTA_DST: i32 = 0x1;
+    const RTA_GATEWAY: i32 = 0x2;
+    const RTA_NETMASK: i32 = 0x4;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct RtMetrics {
+        rmx_locks: u32,
+        rmx_mtu: u32,
+        rmx_hopcount: u32,
+        rmx_expire: i32,
+        rmx_recvpipe: u32,
+        rmx_sendpipe: u32,
+        rmx_ssthresh: u32,
+        rmx_rtt: u32,
+        rmx_rttvar: u32,
+        rmx_pksent: u32,
+        rmx_state: u32,
+        rmx_filler: [u32; 3],
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct RtMsghdr2 {
+        rtm_msglen: u16,
+        rtm_version: u8,
+        rtm_type: u8,
+        rtm_index: u16,
+        rtm_flags: i32,
+        rtm_addrs: i32,
+        rtm_refcnt: i32,
+        rtm_parentflags: i32,
+        rtm_reserved: i32,
+        rtm_use: i32,
+        rtm_inits: u32,
+        rtm_rmx: RtMetrics,
+    }
+
+    let mut mib: [libc::c_int; 6] = [
+        libc::CTL_NET,
+        libc::PF_ROUTE,
+        0,
+        libc::AF_INET,
+        NET_RT_DUMP2,
+        0,
+    ];
+    let mut len: libc::size_t = 0;
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len == 0 {
+        return (HashMap::new(), HashMap::new());
+    }
+
+    // Add headroom in case routing table grows between sizing and read
+    len = len.saturating_add(len / 4).max(4096);
+    let mut buf = vec![0u8; len];
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return (HashMap::new(), HashMap::new());
+    }
+    buf.truncate(len);
+
+    let mut gateways: HashMap<String, IpAddr> = HashMap::new();
+    let mut scopes: HashMap<String, RouteScope> = HashMap::new();
+    let mut half_low: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut half_high: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let hdr_size = std::mem::size_of::<RtMsghdr2>();
+    let mut offset = 0usize;
+
+    while offset + hdr_size <= buf.len() {
+        let hdr: RtMsghdr2 =
+            unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<RtMsghdr2>()) };
+        let msg_len = hdr.rtm_msglen as usize;
+        if msg_len < hdr_size || offset + msg_len > buf.len() {
+            break;
+        }
+        let msg_end = offset + msg_len;
+
+        if (hdr.rtm_flags & RTF_UP) != 0 && hdr.rtm_index > 0 {
+            let mut ifname_buf = [0u8; libc::IF_NAMESIZE];
+            let name_ptr = unsafe {
+                libc::if_indextoname(hdr.rtm_index as u32, ifname_buf.as_mut_ptr().cast())
+            };
+            if !name_ptr.is_null() {
+                let iface = unsafe { CStr::from_ptr(name_ptr) }
+                    .to_string_lossy()
+                    .into_owned();
+
+                let mut sa_off = offset + hdr_size;
+                let mut dst_ip: Option<Ipv4Addr> = None;
+                let mut gw_ip: Option<Ipv4Addr> = None;
+                let mut mask_ip: Option<Ipv4Addr> = None;
+
+                for bit_idx in 0..8 {
+                    let bit = 1 << bit_idx;
+                    if (hdr.rtm_addrs & bit) == 0 {
+                        continue;
+                    }
+                    if sa_off + 2 > msg_end {
+                        break;
+                    }
+                    let sa_len = buf[sa_off] as usize;
+                    let sa_family = buf[sa_off + 1] as i32;
+                    let step = if sa_len == 0 {
+                        4
+                    } else {
+                        (sa_len + 3) & !3
+                    };
+                    if sa_off + step > msg_end {
+                        break;
+                    }
+
+                    if sa_family == libc::AF_INET && sa_len >= 8 {
+                        let ip = Ipv4Addr::new(
+                            buf[sa_off + 4],
+                            buf[sa_off + 5],
+                            buf[sa_off + 6],
+                            buf[sa_off + 7],
+                        );
+                        match bit {
+                            RTA_DST => dst_ip = Some(ip),
+                            RTA_GATEWAY => gw_ip = Some(ip),
+                            RTA_NETMASK => mask_ip = Some(ip),
+                            _ => {}
+                        }
+                    } else if bit == RTA_NETMASK && sa_len == 0 {
+                        // Zero-length sockaddr for RTA_NETMASK represents 0.0.0.0 (/0 default route)
+                        mask_ip = Some(Ipv4Addr::UNSPECIFIED);
+                    }
+                    sa_off += step;
+                }
+
+                let is_default = dst_ip == Some(Ipv4Addr::UNSPECIFIED)
+                    && (mask_ip.is_none() || mask_ip == Some(Ipv4Addr::UNSPECIFIED));
+                let is_half_low = dst_ip == Some(Ipv4Addr::UNSPECIFIED)
+                    && mask_ip == Some(Ipv4Addr::new(128, 0, 0, 0));
+                let is_half_high = dst_ip == Some(Ipv4Addr::new(128, 0, 0, 0))
+                    && mask_ip == Some(Ipv4Addr::new(128, 0, 0, 0));
+                let is_scoped = (hdr.rtm_flags & RTF_IFSCOPE) != 0;
+
+                if is_half_low {
+                    half_low.insert(iface.clone());
+                }
+                if is_half_high {
+                    half_high.insert(iface.clone());
+                }
+
+                if is_default {
+                    if (hdr.rtm_flags & RTF_GATEWAY) != 0
+                        && let Some(gw) = gw_ip
+                        && !gw.is_unspecified()
+                    {
+                        gateways.entry(iface.clone()).or_insert(IpAddr::V4(gw));
+                    }
+                    let scope = if is_scoped {
+                        RouteScope::ScopedDefault
+                    } else {
+                        RouteScope::FullTunnel
+                    };
+                    scopes
+                        .entry(iface)
+                        .and_modify(|cur| {
+                            if scope == RouteScope::FullTunnel
+                                || (*cur == RouteScope::SplitOnly
+                                    && scope == RouteScope::ScopedDefault)
+                            {
+                                *cur = scope;
+                            }
+                        })
+                        .or_insert(scope);
+                } else if dst_ip.is_some() {
+                    scopes.entry(iface).or_insert(RouteScope::SplitOnly);
+                }
+            }
+        }
+
+        offset = msg_end;
+    }
+
+    for iface in half_low.intersection(&half_high) {
+        scopes.insert(iface.clone(), RouteScope::FullTunnel);
+    }
+
+    (gateways, scopes)
+}
+
+/// Read Linux IPv4 routes directly from the kernel via `rtnetlink` (`NETLINK_ROUTE`)
+/// across all routing tables without spawning `ip route`.
+#[cfg(target_os = "linux")]
+fn discover_linux_routing_rtnetlink() -> (HashMap<String, IpAddr>, HashMap<String, RouteScope>) {
+    use futures::TryStreamExt;
+    use netlink_packet_route::route::{RouteAddress, RouteAttribute};
+    use rtnetlink::RouteMessageBuilder;
+
+    let query = async {
+        let (conn, handle, _) = rtnetlink::new_connection().ok()?;
+        let conn_task = tokio::spawn(conn);
+
+        let mut gateways: HashMap<String, IpAddr> = HashMap::new();
+        let mut scopes: HashMap<String, RouteScope> = HashMap::new();
+
+        let msg = RouteMessageBuilder::<Ipv4Addr>::new().build();
+        let mut stream = handle.route().get(msg).execute();
+        while let Ok(Some(route)) = stream.try_next().await {
+            let mut oif_idx: Option<u32> = None;
+            let mut gw_ip: Option<IpAddr> = None;
+            let mut table: u32 = route.header.table as u32;
+
+            for attr in &route.attributes {
+                match attr {
+                    RouteAttribute::Oif(idx) => oif_idx = Some(*idx),
+                    RouteAttribute::Gateway(RouteAddress::Inet(v4)) => {
+                        gw_ip = Some(IpAddr::V4(*v4));
+                    }
+                    RouteAttribute::Table(t) => table = *t,
+                    _ => {}
+                }
+            }
+
+            let Some(idx) = oif_idx else {
+                continue;
+            };
+            let mut buf = [0u8; libc::IF_NAMESIZE];
+            let ptr = unsafe { libc::if_indextoname(idx, buf.as_mut_ptr().cast()) };
+            if ptr.is_null() {
+                continue;
+            }
+            let iface = unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned();
+
+            // Skip local/broadcast/unreachable tables (255 = RT_TABLE_LOCAL)
+            if table == 255 {
+                continue;
+            }
+
+            let is_default = route.header.destination_prefix_length == 0;
+            if is_default {
+                if let Some(gw) = gw_ip {
+                    gateways.entry(iface.clone()).or_insert(gw);
+                }
+                let scope = if table == 254 {
+                    RouteScope::FullTunnel
+                } else {
+                    RouteScope::ScopedDefault
+                };
+                scopes
+                    .entry(iface)
+                    .and_modify(|cur| {
+                        if scope == RouteScope::FullTunnel
+                            || (*cur == RouteScope::SplitOnly
+                                && scope == RouteScope::ScopedDefault)
+                        {
+                            *cur = scope;
+                        }
+                    })
+                    .or_insert(scope);
+            } else {
+                scopes.entry(iface).or_insert(RouteScope::SplitOnly);
+            }
+        }
+
+        conn_task.abort();
+        Some((gateways, scopes))
+    };
+
+    run_outside_tokio(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .and_then(|rt| rt.block_on(query))
+            .unwrap_or_else(|| (HashMap::new(), HashMap::new()))
+    })
 }
 
 /// Parse macOS `scutil --dns` output into per-interface DNS servers and search domains.
