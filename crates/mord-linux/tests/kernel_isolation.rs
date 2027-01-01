@@ -818,19 +818,28 @@ fn kernel_test_mordd_ipc_end_to_end() {
     let mut topo = TestTopology::setup();
     topo.spawn_netns_probe(NS_VPN, "tcp_hold_server", &format!("{VPN_PEER_IP}:18090"));
 
-    // Locate the compiled `mordd` binary in target/debug or target/release
-    let exe = std::env::current_exe().unwrap();
-    let target_profile_dir = exe
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("target profile dir");
-    let mordd_bin = target_profile_dir.join("mordd");
-    if !mordd_bin.is_file() {
-        panic!(
-            "mordd binary not built at {}; run `cargo build -p mord-daemon` first",
-            mordd_bin.display()
-        );
-    }
+    // Locate the compiled `mordd` binary in workspace target/debug or target/release
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("workspace root");
+    let mordd_bin = std::env::var_os("MORDD_BIN")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let p = workspace_root.join("target/debug/mordd");
+            p.is_file().then_some(p)
+        })
+        .or_else(|| {
+            let p = workspace_root.join("target/release/mordd");
+            p.is_file().then_some(p)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "mordd binary not found under {}/target/{{debug,release}}/mordd; run `cargo build -p mord-daemon` first",
+                workspace_root.display()
+            )
+        });
 
     let sock_path = PathBuf::from(format!("/tmp/mordd-ktest-{}.sock", Uuid::new_v4().simple()));
     let mut daemon = Command::new(&mordd_bin)

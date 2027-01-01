@@ -444,6 +444,21 @@ add chain inet {NFT_TABLE} postrouting {{ type nat hook postrouting priority src
 
     fn apply_ip_rules(&self) -> Result<()> {
         for args in self.render_ip_commands() {
+            // `ip rule` does not support `replace` in iproute2; make `add` idempotent by
+            // deleting any identical existing rule first (ignoring ENOENT).
+            if let Some(add_pos) = args.iter().position(|a| a == "add")
+                && add_pos > 0
+                && args[add_pos - 1] == "rule"
+            {
+                let mut del_args = args.clone();
+                del_args[add_pos] = "del".into();
+                let _ = Command::new("ip")
+                    .args(&del_args)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+
             let status = Command::new("ip")
                 .args(&args)
                 .status()
@@ -496,7 +511,7 @@ fn append_interface_ip_commands(
     // 2. Policy rule sending marked IPv4 packets to the dedicated table.
     cmds.push(vec![
         "rule".into(),
-        "replace".into(),
+        "add".into(),
         "fwmark".into(),
         mark_hex.clone(),
         "lookup".into(),
@@ -509,7 +524,7 @@ fn append_interface_ip_commands(
     if kill_switch {
         cmds.push(vec![
             "rule".into(),
-            "replace".into(),
+            "add".into(),
             "fwmark".into(),
             mark_hex.clone(),
             "blackhole".into(),
@@ -533,7 +548,7 @@ fn append_interface_ip_commands(
         cmds.push(vec![
             "-6".into(),
             "rule".into(),
-            "replace".into(),
+            "add".into(),
             "fwmark".into(),
             mark_hex.clone(),
             "lookup".into(),
@@ -545,7 +560,7 @@ fn append_interface_ip_commands(
             cmds.push(vec![
                 "-6".into(),
                 "rule".into(),
-                "replace".into(),
+                "add".into(),
                 "fwmark".into(),
                 mark_hex,
                 "blackhole".into(),
