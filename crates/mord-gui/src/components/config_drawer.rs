@@ -69,16 +69,33 @@ impl LiveEditDraft {
                         String::new(),
                     )
                 }
-                EgressTarget::Proxy(ref p) => (
-                    "proxy".to_string(),
-                    catalog.entries().first().map(|c| c.id),
-                    p.protocol.scheme().to_string(),
-                    p.host.clone(),
-                    p.port.to_string(),
-                    p.username.clone().unwrap_or_default(),
-                    p.password.clone().unwrap_or_default(),
-                    p.via_interface.clone().unwrap_or_default(),
-                ),
+                EgressTarget::Proxy(ref p) => {
+                    if let Some(cid) = app.spec.connection_id
+                        && catalog.find_by_id(cid).is_some()
+                    {
+                        (
+                            "configured".to_string(),
+                            Some(cid),
+                            p.protocol.scheme().to_string(),
+                            p.host.clone(),
+                            p.port.to_string(),
+                            p.username.clone().unwrap_or_default(),
+                            p.password.clone().unwrap_or_default(),
+                            p.via_interface.clone().unwrap_or_default(),
+                        )
+                    } else {
+                        (
+                            "proxy".to_string(),
+                            catalog.entries().first().map(|c| c.id),
+                            p.protocol.scheme().to_string(),
+                            p.host.clone(),
+                            p.port.to_string(),
+                            p.username.clone().unwrap_or_default(),
+                            p.password.clone().unwrap_or_default(),
+                            p.via_interface.clone().unwrap_or_default(),
+                        )
+                    }
+                }
             };
 
         let (dns_mode, custom_dns_ips, custom_dns_domains) = match &app.spec.dns {
@@ -135,16 +152,23 @@ impl LiveEditDraft {
             let conn = catalog
                 .find_by_id(cid)
                 .ok_or_else(|| "Selected connection is no longer configured.".to_string())?;
-            let iface_name = conn.interface.clone().ok_or_else(|| {
-                format!(
-                    "Connection \"{}\" is currently disconnected. Connect it first or choose another.",
-                    conn.display_label
-                )
-            })?;
-            next.interface = iface_name.clone();
-            next.egress = Some(EgressTarget::Interface { name: iface_name });
-            next.connection_id = Some(conn.id);
-            next.connection_name = Some(conn.name.clone());
+            if let Some(ref proxy_cfg) = conn.proxy {
+                next.interface.clear();
+                next.egress = Some(EgressTarget::Proxy(proxy_cfg.clone()));
+                next.connection_id = Some(conn.id);
+                next.connection_name = Some(conn.name.clone());
+            } else {
+                let iface_name = conn.interface.clone().ok_or_else(|| {
+                    format!(
+                        "Connection \"{}\" is currently disconnected. Connect it first or choose another.",
+                        conn.display_label
+                    )
+                })?;
+                next.interface = iface_name.clone();
+                next.egress = Some(EgressTarget::Interface { name: iface_name });
+                next.connection_id = Some(conn.id);
+                next.connection_name = Some(conn.name.clone());
+            }
         } else {
             let host = self.proxy_host.trim().to_string();
             if host.is_empty() {

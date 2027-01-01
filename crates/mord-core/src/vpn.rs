@@ -17,6 +17,7 @@ pub enum VpnProvider {
     WireGuard,
     Tailscale,
     OpenVpn,
+    Ssh,
     Mullvad,
     CloudflareWarp,
     ProtonVpn,
@@ -33,6 +34,7 @@ impl VpnProvider {
             Self::WireGuard => "WireGuard",
             Self::Tailscale => "Tailscale",
             Self::OpenVpn => "OpenVPN",
+            Self::Ssh => "SSH Tunnel",
             Self::Mullvad => "Mullvad",
             Self::CloudflareWarp => "Cloudflare WARP",
             Self::ProtonVpn => "Proton VPN",
@@ -49,6 +51,7 @@ impl VpnProvider {
             Self::WireGuard => "WG",
             Self::Tailscale => "TAILSCALE",
             Self::OpenVpn => "OPENVPN",
+            Self::Ssh => "SSH",
             Self::Mullvad => "MULLVAD",
             Self::CloudflareWarp => "WARP",
             Self::ProtonVpn => "PROTON",
@@ -65,6 +68,7 @@ impl VpnProvider {
             Self::WireGuard => "badge-vpn-wireguard",
             Self::Tailscale => "badge-vpn-tailscale",
             Self::OpenVpn => "badge-vpn-openvpn",
+            Self::Ssh => "badge-vpn-ssh",
             Self::CloudflareWarp => "badge-vpn-warp",
             Self::ProtonVpn => "badge-vpn-proton",
             Self::Mullvad => "badge-vpn-mullvad",
@@ -700,7 +704,7 @@ fn is_vpn_client_running(provider: VpnProvider) -> bool {
         VpnProvider::ProtonVpn => &["protonvpn"],
         VpnProvider::Cisco => &["vpnagentd", "openconnect"],
         VpnProvider::ZeroTier => &["zerotier"],
-        VpnProvider::Ipsec | VpnProvider::Generic => return false,
+        VpnProvider::Ssh | VpnProvider::Ipsec | VpnProvider::Generic => return false,
     };
 
     let mut sys = sysinfo::System::new();

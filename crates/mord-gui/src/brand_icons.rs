@@ -187,6 +187,17 @@ pub fn VpnProviderIcon(provider: VpnProvider, #[props(default = 14)] size: u32) 
                 path { d: "M12 13.4L10.3 20.5h3.4L12 13.4Z", fill: "currentColor", stroke: "none" }
             }
         },
+        // SSH Tunnel: crisp terminal prompt `>_` in rounded frame
+        VpnProvider::Ssh => rsx! {
+            svg {
+                width: "{size}", height: "{size}", view_box: "0 0 24 24",
+                fill: "none", stroke: "currentColor", stroke_width: "2",
+                stroke_linecap: "round", stroke_linejoin: "round",
+                rect { x: "3", y: "4", width: "18", height: "16", rx: "3" }
+                path { d: "M7.5 9.5L10.5 12L7.5 14.5" }
+                line { x1: "12.5", y1: "14.5", x2: "16.5", y2: "14.5" }
+            }
+        },
         // Cloudflare WARP: cloud + lightning vector
         VpnProvider::CloudflareWarp => rsx! {
             svg {

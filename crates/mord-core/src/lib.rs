@@ -25,12 +25,14 @@ pub use routing::{
     lan_preset_rules, match_domain_pattern, merge_unique_rules, parse_cli_route_rule,
 };
 pub use tunnel::{
-    ManagedTunnel, OpenVpnTunnelConfig, ParsedTunnelConfig, StartedTunnel, TunnelHelperSource,
-    TunnelHelperStatus, WgTunnelConfig, add_scoped_default_route, amneziawg_asset_name,
+    ManagedTunnel, OpenVpnTunnelConfig, ParsedTunnelConfig, SshAuthMethod, SshConfigHost,
+    SshTunnelConfig, SshTunnelProxy, StartedTunnel, TunnelHelperSource, TunnelHelperStatus,
+    WgTunnelConfig, add_scoped_default_route, amneziawg_asset_name, current_os_username,
     detect_openvpn_binary, detect_openvpn_binary_with_source, detect_wg_binary,
-    detect_wg_binary_with_source, ensure_wg_binary, managed_helpers_dir, openvpn_install_hint,
-    parse_ovpn_conf, parse_tunnel_conf, parse_wg_conf, provision_amneziawg_go,
-    run_uapi_tunnel_bringup, start_scoped_tunnel, stop_scoped_tunnel,
+    detect_wg_binary_with_source, discover_ssh_config_hosts, ensure_wg_binary, expand_tilde_str,
+    managed_helpers_dir, openvpn_install_hint, parse_ovpn_conf, parse_ssh_config,
+    parse_tunnel_conf, parse_wg_conf, provision_amneziawg_go, run_uapi_tunnel_bringup,
+    start_scoped_tunnel, stop_scoped_tunnel,
 };
 pub use vpn::{
     VpnControlKind, VpnIntegration, VpnProvider, discover_vpn_integrations, toggle_vpn_integration,

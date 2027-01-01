@@ -47,6 +47,7 @@ native-tls = "0.2"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 open = "5"
 futures = "0.3"
+russh = { version = "0.67", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 system-configuration = "0.6"
 rtnetlink = "0.16"
 netlink-packet-core = "0.7"

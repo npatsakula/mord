@@ -359,6 +359,12 @@ fn MordWorkspace() -> Element {
     let ctrl_del_conn = Arc::clone(&controller);
     let ctrl_save_conn = Arc::clone(&controller);
     let ctrl_import_tun = Arc::clone(&controller);
+    let ctrl_import_ssh = Arc::clone(&controller);
+    let ssh_config_hosts = controller
+        .lock()
+        .ok()
+        .map(|g| g.ssh_config_hosts())
+        .unwrap_or_default();
     let ctrl_scoped_route = Arc::clone(&controller);
     let ctrl_seal_table = Arc::clone(&controller);
     let ctrl_seal_drawer = Arc::clone(&controller);
@@ -739,6 +745,7 @@ fn MordWorkspace() -> Element {
 
             ImportTunnelModal {
                 open: ui.show_import_tunnel()(),
+                ssh_hosts: ssh_config_hosts.clone(),
                 on_close: move |_| ui.show_import_tunnel().set(false),
                 on_import: move |(name, conf, username, password): (
                     String,
@@ -768,6 +775,35 @@ fn MordWorkspace() -> Element {
                         Some(Err(err)) => {
                             toast_api.error(
                                 "Import Failed".to_string(),
+                                ToastOptions::new().description(err.to_string()),
+                            );
+                        }
+                        None => {}
+                    }
+                },
+                on_import_ssh: move |(name, ssh_cfg): (String, mord_core::SshTunnelConfig)| {
+                    let res = ctrl_import_ssh
+                        .lock()
+                        .ok()
+                        .map(|mut g| g.import_ssh_tunnel(name, ssh_cfg));
+                    match res {
+                        Some(Ok(t)) => {
+                            ui.show_import_tunnel().set(false);
+                            toast_api.success(
+                                format!("Added {}", t.name),
+                                ToastOptions::new().description(format!(
+                                    "Pure-Rust SSH tunnel ({}) ready — click Connect (no root needed).",
+                                    t.endpoint_summary()
+                                )),
+                            );
+                            if let Ok(mut g) = ctrl_import_ssh.lock() {
+                                workspace.managed_tunnels().set(g.managed_tunnels());
+                                workspace.logs().set(g.logs().to_vec());
+                            }
+                        }
+                        Some(Err(err)) => {
+                            toast_api.error(
+                                "SSH Tunnel Failed".to_string(),
                                 ToastOptions::new().description(err.to_string()),
                             );
                         }

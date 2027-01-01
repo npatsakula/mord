@@ -4,7 +4,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::model::{DnsConfig, EgressTarget, InterfaceKind, LaunchSpec, NetworkInterface};
+use crate::model::{
+    DnsConfig, EgressTarget, InterfaceKind, LaunchSpec, NetworkInterface, ProxyConfig,
+};
 use crate::tunnel::ManagedTunnel;
 use crate::vpn::VpnProvider;
 
@@ -63,8 +65,11 @@ pub struct ResolvedConnection {
     pub display_label: String,
     /// `true` when another configured connection shares this same name.
     pub is_name_ambiguous: bool,
-    /// Underlying OS interface name (`en0`, `utun20`, etc.). `None` for offline scoped tunnels.
+    /// Underlying OS interface name (`en0`, `utun20`, etc.). `None` for offline scoped tunnels
+    /// or in-process proxy tunnels (such as pure-Rust SSH dynamic tunnels).
     pub interface: Option<String>,
+    /// Live local proxy endpoint when this connection is an in-process dynamic tunnel (e.g. SSH).
+    pub proxy: Option<ProxyConfig>,
     /// Whether this connection is currently up and ready to cage applications.
     pub online: bool,
     /// Live host interface metadata when currently present.
@@ -164,18 +169,34 @@ impl ConnectionCatalog {
                 configured_iface_names.insert(ifn.clone());
             }
 
-            let display_label = format_disambiguated_name(
-                &t.name,
-                t.active_interface.as_deref(),
-                ambiguous,
-            );
-            let online = t.connected && t.active_interface.is_some();
-            let status_text = if online {
-                "Connected (-ifscope)".to_string()
+            let disambig_hint = t
+                .active_interface
+                .clone()
+                .or_else(|| t.active_proxy.as_ref().map(|p| format!(":{}", p.port)))
+                .or_else(|| t.is_ssh().then(|| t.endpoint_summary()));
+            let display_label =
+                format_disambiguated_name(&t.name, disambig_hint.as_deref(), ambiguous);
+            let (online, status_text, subtitle) = if t.is_ssh() {
+                let online = t.connected && t.active_proxy.is_some();
+                let status = if let Some(ref p) = t.active_proxy
+                    && online
+                {
+                    format!("Connected (SOCKS5 :{})", p.port)
+                } else {
+                    "Ready (Disconnected)".to_string()
+                };
+                let sub = format!("SSH Tunnel • {}", t.endpoint_summary());
+                (online, status, sub)
             } else {
-                "Ready (Disconnected)".to_string()
+                let online = t.connected && t.active_interface.is_some();
+                let status = if online {
+                    "Connected (-ifscope)".to_string()
+                } else {
+                    "Ready (Disconnected)".to_string()
+                };
+                let sub = format!("Mord Scoped • {}", t.endpoint_summary());
+                (online, status, sub)
             };
-            let subtitle = format!("Mord Scoped • {}", t.endpoint_summary());
             let (eff_dns, eff_domains) = t.effective_dns();
             let default_dns = if eff_dns.is_empty() {
                 DnsConfig::InterfaceDefault
@@ -193,6 +214,7 @@ impl ConnectionCatalog {
                 display_label,
                 is_name_ambiguous: ambiguous,
                 interface: t.active_interface.clone(),
+                proxy: t.active_proxy.clone(),
                 online,
                 live_interface: live,
                 vpn_provider: Some(t.provider),
@@ -242,6 +264,7 @@ impl ConnectionCatalog {
                 display_label,
                 is_name_ambiguous: ambiguous,
                 interface: Some(c.interface.clone()),
+                proxy: None,
                 online,
                 live_interface: live,
                 vpn_provider,
@@ -307,16 +330,21 @@ impl ConnectionCatalog {
 
     /// Resolve the user-facing egress badge text for a [`LaunchSpec`].
     pub fn display_label_for_spec(&self, spec: &LaunchSpec) -> String {
+        if let Some(cid) = spec.connection_id
+            && let Some(entry) = self.find_by_id(cid)
+        {
+            return entry.display_label.clone();
+        }
         match spec.effective_egress() {
             EgressTarget::Proxy(cfg) => {
+                if let Some(ref saved_name) = spec.connection_name
+                    && !saved_name.trim().is_empty()
+                {
+                    return saved_name.clone();
+                }
                 format!("{} {}:{}", cfg.protocol.badge(), cfg.host, cfg.port)
             }
             EgressTarget::Interface { name } => {
-                if let Some(cid) = spec.connection_id
-                    && let Some(entry) = self.find_by_id(cid)
-                {
-                    return entry.display_label.clone();
-                }
                 if let Some(entry) = self.find_by_interface(&name) {
                     return entry.display_label.clone();
                 }
@@ -332,6 +360,12 @@ impl ConnectionCatalog {
 
     /// Resolve the full user-facing egress summary (e.g. for ConfigDrawer and toasts).
     pub fn display_summary_for_spec(&self, spec: &LaunchSpec) -> String {
+        if let Some(cid) = spec.connection_id
+            && let Some(entry) = self.find_by_id(cid)
+            && entry.proxy.is_some()
+        {
+            return format!("{} ({})", entry.display_label, entry.subtitle);
+        }
         match spec.effective_egress() {
             EgressTarget::Proxy(cfg) => {
                 if let Some(ref via) = cfg.via_interface {

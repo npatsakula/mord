@@ -186,19 +186,29 @@ impl<Lens> Store<LauncherForm, Lens> {
                     "Selected connection is no longer configured. Pick another connection."
                         .to_string()
                 })?;
-                let iface_name = conn.interface.clone().ok_or_else(|| {
-                    format!(
-                        "Connection \"{}\" is currently disconnected. Connect it in Connections first.",
-                        conn.display_label
+                if let Some(ref proxy_cfg) = conn.proxy {
+                    (
+                        String::new(),
+                        EgressTarget::Proxy(proxy_cfg.clone()),
+                        Some(conn.id),
+                        Some(conn.name.clone()),
+                        conn.display_label.clone(),
                     )
-                })?;
-                (
-                    iface_name.clone(),
-                    EgressTarget::Interface { name: iface_name },
-                    Some(conn.id),
-                    Some(conn.name.clone()),
-                    conn.display_label.clone(),
-                )
+                } else {
+                    let iface_name = conn.interface.clone().ok_or_else(|| {
+                        format!(
+                            "Connection \"{}\" is currently disconnected. Connect it in Connections first.",
+                            conn.display_label
+                        )
+                    })?;
+                    (
+                        iface_name.clone(),
+                        EgressTarget::Interface { name: iface_name },
+                        Some(conn.id),
+                        Some(conn.name.clone()),
+                        conn.display_label.clone(),
+                    )
+                }
             } else {
                 let host = self.proxy_host()().trim().to_string();
                 if host.is_empty() {

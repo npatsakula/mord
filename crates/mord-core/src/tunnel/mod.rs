@@ -1,9 +1,10 @@
-//! Native Mord-managed scoped AmneziaWG (v1.x–v3.1), WireGuard, and OpenVPN tunnels.
+//! Native Mord-managed scoped AmneziaWG (v1.x–v3.1), WireGuard, OpenVPN, and pure-Rust SSH tunnels.
 
 pub mod conf;
 pub mod helpers;
 pub mod openvpn;
 pub mod runner;
+pub mod ssh;
 
 use std::net::IpAddr;
 
@@ -12,6 +13,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::model::ProxyConfig;
 use crate::proxy::interface_is_ready;
 use crate::vpn::VpnProvider;
 
@@ -26,6 +28,10 @@ pub use openvpn::{
     openvpn_install_hint, parse_ovpn_conf, parse_ovpn_ready_output, sanitize_ovpn_for_scoped_run,
 };
 pub use runner::{StartedTunnel, add_scoped_default_route, start_scoped_tunnel, stop_scoped_tunnel};
+pub use ssh::{
+    SshAuthMethod, SshConfigHost, SshTunnelConfig, SshTunnelProxy, current_os_username,
+    discover_ssh_config_hosts, expand_tilde_str, parse_ssh_config,
+};
 
 /// Auto-detected tunnel configuration (WireGuard/AmneziaWG `.conf` OR OpenVPN `.ovpn`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +82,9 @@ pub struct ManagedTunnel {
     /// OpenVPN `.ovpn` configuration (populated for OpenVPN scoped tunnels).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openvpn: Option<OpenVpnTunnelConfig>,
+    /// Pure-Rust SSH dynamic tunnel configuration (`russh`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshTunnelConfig>,
     /// When true (default), configures peer `AllowedIPs = 0.0.0.0/0` (and `::/0` if IPv6)
     /// inside the WireGuard daemon so Mord-caged apps can reach any destination through it,
     /// while OS routing stays strictly `-ifscope`.
@@ -84,6 +93,9 @@ pub struct ManagedTunnel {
     pub created_at: DateTime<Utc>,
     #[serde(default)]
     pub active_interface: Option<String>,
+    /// Live local SOCKS5/HTTP proxy address for in-process dynamic tunnels (e.g. SSH `russh`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_proxy: Option<ProxyConfig>,
     #[serde(default)]
     pub active_pid: Option<u32>,
     #[serde(default)]
@@ -124,9 +136,11 @@ impl ManagedTunnel {
                     provider,
                     config: Some(wg),
                     openvpn: None,
+                    ssh: None,
                     force_full_allowed_ips: true,
                     created_at: Utc::now(),
                     active_interface: None,
+                    active_proxy: None,
                     active_pid: None,
                     connected: false,
                     pushed_dns: Vec::new(),
@@ -144,9 +158,11 @@ impl ManagedTunnel {
                     provider: VpnProvider::OpenVpn,
                     config: None,
                     openvpn: Some(ovpn),
+                    ssh: None,
                     force_full_allowed_ips: true,
                     created_at: Utc::now(),
                     active_interface: None,
+                    active_proxy: None,
                     active_pid: None,
                     connected: false,
                     pushed_dns: Vec::new(),
@@ -156,8 +172,36 @@ impl ManagedTunnel {
         }
     }
 
+    pub fn from_ssh(name: String, ssh: SshTunnelConfig) -> Result<Self> {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            bail!("Tunnel name cannot be empty");
+        }
+        ssh.validate()?;
+        Ok(Self {
+            id: Uuid::new_v4(),
+            name: trimmed_name.to_string(),
+            provider: VpnProvider::Ssh,
+            config: None,
+            openvpn: None,
+            ssh: Some(ssh),
+            force_full_allowed_ips: false,
+            created_at: Utc::now(),
+            active_interface: None,
+            active_proxy: None,
+            active_pid: None,
+            connected: false,
+            pushed_dns: Vec::new(),
+            pushed_domains: Vec::new(),
+        })
+    }
+
     pub fn is_openvpn(&self) -> bool {
         self.openvpn.is_some()
+    }
+
+    pub fn is_ssh(&self) -> bool {
+        self.ssh.is_some()
     }
 
     pub fn endpoint_summary(&self) -> String {
@@ -165,6 +209,8 @@ impl ManagedTunnel {
             wg.peer_endpoint.clone()
         } else if let Some(ref ovpn) = self.openvpn {
             ovpn.primary_endpoint()
+        } else if let Some(ref ssh) = self.ssh {
+            ssh.endpoint_summary()
         } else {
             "—".into()
         }
@@ -185,9 +231,29 @@ impl ManagedTunnel {
         (Vec::new(), Vec::new())
     }
 
-    /// Reconcile live interface & PID state against the OS.
+    /// Reconcile live interface & PID / local SSH proxy state against the OS.
     pub fn refresh_live_state(&mut self) -> bool {
         let was_connected = self.connected;
+        if self.is_ssh() {
+            let still_up = self.active_proxy.as_ref().is_some_and(|p| {
+                let addr = format!("{}:{}", p.host, p.port);
+                std::net::TcpStream::connect_timeout(
+                    &addr
+                        .parse()
+                        .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], p.port))),
+                    std::time::Duration::from_millis(80),
+                )
+                .is_ok()
+            });
+            if still_up {
+                self.connected = true;
+            } else {
+                self.connected = false;
+                self.active_proxy = None;
+                self.active_pid = None;
+            }
+            return self.connected != was_connected;
+        }
         let still_up = self
             .active_interface
             .as_deref()

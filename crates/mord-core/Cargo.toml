@@ -26,6 +26,7 @@ sha2 = "0.10"
 ureq = { version = "3", default-features = false, features = ["native-tls"] }
 sysinfo.workspace = true
 open.workspace = true
+russh.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

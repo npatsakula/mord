@@ -5,8 +5,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use mord_backend::MordController;
 use mord_core::{
-    AppTarget, AppTrafficStats, DnsConfig, EgressTarget, InterfaceKind, LaunchSpec, ProxyConfig,
-    VpnProvider, detect_wg_binary_with_source, docker_preset_rules, merge_unique_rules,
+    AppTarget, AppTrafficStats, ConfigStore, DnsConfig, EgressTarget, InterfaceKind, LaunchSpec,
+    ManagedTunnel, ProxyConfig, SshAuthMethod, SshTunnelConfig, SshTunnelProxy, VpnProvider,
+    current_os_username, detect_wg_binary_with_source, docker_preset_rules, merge_unique_rules,
     parse_cli_route_rule, run_uapi_tunnel_bringup, system_log_info,
 };
 use uuid::Uuid;
@@ -108,6 +109,14 @@ enum Commands {
         #[arg(long)]
         log: PathBuf,
     },
+    /// Internal detached pure-Rust SSH dynamic tunnel server for `mord tunnels up`
+    #[command(name = "internal-ssh-serve", hide = true)]
+    InternalSshServe {
+        #[arg(long)]
+        id: Uuid,
+        #[arg(long)]
+        ready_file: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -130,7 +139,7 @@ enum ConnectionAction {
 
 #[derive(Subcommand)]
 enum TunnelAction {
-    /// List imported scoped AmneziaWG / WireGuard / OpenVPN tunnels
+    /// List imported scoped AmneziaWG / WireGuard / OpenVPN / SSH tunnels
     List,
     /// Import an AmneziaWG/WireGuard `.conf` or OpenVPN `.ovpn` file
     Import {
@@ -144,6 +153,44 @@ enum TunnelAction {
         /// Optional password for OpenVPN profiles with `auth-user-pass`
         #[arg(short = 'p', long)]
         password: Option<String>,
+    },
+    /// Add a pure-Rust SSH dynamic tunnel (e.g. `mord tunnels ssh "Prod Bastion" deploy@203.0.113.10`)
+    Ssh {
+        /// Friendly name for this SSH tunnel
+        name: String,
+        /// Target SSH destination (`[user@]host[:port]` or host)
+        target: String,
+        /// SSH port (defaults to 22 unless specified in target)
+        #[arg(short = 'P', long)]
+        port: Option<u16>,
+        /// SSH username (defaults to user@ in target or current OS user)
+        #[arg(short = 'u', long)]
+        user: Option<String>,
+        /// Private key file path (uses SSH agent / ~/.ssh/id_* when omitted)
+        #[arg(short = 'i', long)]
+        key: Option<String>,
+        /// Passphrase for encrypted private key
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Password for password authentication
+        #[arg(long)]
+        password: Option<String>,
+        /// Optional bastion / jump host(s) (`user@bastion:22`, comma-separated, or ~/.ssh/config alias)
+        #[arg(short = 'J', long)]
+        jump: Option<String>,
+        /// Strictly require host key to already exist in ~/.ssh/known_hosts (disable TOFU)
+        #[arg(long)]
+        strict_host_key: bool,
+    },
+    /// List hosts discovered in `~/.ssh/config` for quick import
+    SshHosts,
+    /// Import a host alias from `~/.ssh/config` as a Mord SSH tunnel
+    SshImport {
+        /// Host alias from `~/.ssh/config`
+        alias: String,
+        /// Optional custom tunnel name (defaults to alias)
+        #[arg(short, long)]
+        name: Option<String>,
     },
     /// Bring a scoped tunnel UP (adds only `-ifscope` / table route; leaves OS traffic untouched)
     Up {
@@ -181,10 +228,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Commands::InternalSshServe { id, ready_file } = cli.command {
+        return run_detached_ssh_tunnel_server(id, &ready_file);
+    }
+
     let mut ctrl = MordController::open_default()?;
 
     match cli.command {
-        Commands::InternalWgUp { .. } => unreachable!(),
+        Commands::InternalWgUp { .. } | Commands::InternalSshServe { .. } => unreachable!(),
         Commands::Status => {
             let h = MordController::probe_engine_health();
             let log_info = system_log_info("gui");
@@ -305,20 +356,101 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 println!(
-                    "{:<10} {:<12} {:<20} {:<12} {:<10} ENDPOINT",
-                    "ID", "PROVIDER", "NAME", "STATUS", "IFACE"
+                    "{:<10} {:<12} {:<20} {:<12} {:<14} ENDPOINT",
+                    "ID", "PROVIDER", "NAME", "STATUS", "IFACE / PROXY"
                 );
                 for t in tunnels {
+                    let binding = t
+                        .active_interface
+                        .clone()
+                        .or_else(|| t.active_proxy.as_ref().map(|p| format!("socks5:{}", p.port)))
+                        .unwrap_or_else(|| "-".into());
                     println!(
-                        "{:<10} {:<12} {:<20} {:<12} {:<10} {}",
+                        "{:<10} {:<12} {:<20} {:<12} {:<14} {}",
                         &t.id.to_string()[..8],
                         t.provider.display_name(),
                         truncate(&t.name, 19),
                         if t.connected { "Connected" } else { "Stopped" },
-                        t.active_interface.as_deref().unwrap_or("-"),
+                        truncate(&binding, 13),
                         t.endpoint_summary()
                     );
                 }
+            }
+            TunnelAction::Ssh {
+                name,
+                target,
+                port,
+                user,
+                key,
+                passphrase,
+                password,
+                jump,
+                strict_host_key,
+            } => {
+                let (parsed_user, parsed_host, parsed_port) = parse_cli_ssh_target(&target)?;
+                let username = user
+                    .or(parsed_user)
+                    .unwrap_or_else(current_os_username);
+                let final_port = port.or(parsed_port).unwrap_or(22);
+                let auth = if let Some(path) = key {
+                    SshAuthMethod::KeyFile { path, passphrase }
+                } else if let Some(password) = password {
+                    SshAuthMethod::Password { password }
+                } else {
+                    SshAuthMethod::Agent
+                };
+                let ssh_cfg = SshTunnelConfig {
+                    host: parsed_host,
+                    port: final_port,
+                    username,
+                    auth,
+                    proxy_jump: jump,
+                    trust_on_first_use: !strict_host_key,
+                    keepalive_secs: 15,
+                };
+                let t = ctrl.import_ssh_tunnel(name, ssh_cfg)?;
+                println!(
+                    "Added SSH tunnel `{}` (id={}, endpoint={})",
+                    t.name,
+                    &t.id.to_string()[..8],
+                    t.endpoint_summary()
+                );
+            }
+            TunnelAction::SshHosts => {
+                let hosts = ctrl.ssh_config_hosts();
+                if hosts.is_empty() {
+                    println!("No concrete host entries found in ~/.ssh/config.");
+                    return Ok(());
+                }
+                println!(
+                    "{:<22} {:<26} {:<14} {:<18} KEY",
+                    "ALIAS", "HOST:PORT", "USER", "PROXYJUMP"
+                );
+                for h in hosts {
+                    println!(
+                        "{:<22} {:<26} {:<14} {:<18} {}",
+                        truncate(&h.alias, 21),
+                        truncate(&format!("{}:{}", h.host_name, h.port), 25),
+                        truncate(h.user.as_deref().unwrap_or("-"), 13),
+                        truncate(h.proxy_jump.as_deref().unwrap_or("-"), 17),
+                        h.identity_file.as_deref().unwrap_or("agent / default")
+                    );
+                }
+            }
+            TunnelAction::SshImport { alias, name } => {
+                let hosts = ctrl.ssh_config_hosts();
+                let found = hosts
+                    .into_iter()
+                    .find(|h| h.alias.eq_ignore_ascii_case(&alias))
+                    .with_context(|| format!("host alias `{alias}` not found in ~/.ssh/config"))?;
+                let tunnel_name = name.unwrap_or_else(|| found.alias.clone());
+                let t = ctrl.import_ssh_tunnel(tunnel_name, found.into_tunnel_config())?;
+                println!(
+                    "Imported ~/.ssh/config host `{alias}` as SSH tunnel `{}` (id={}, endpoint={})",
+                    t.name,
+                    &t.id.to_string()[..8],
+                    t.endpoint_summary()
+                );
             }
             TunnelAction::Import {
                 name,
@@ -341,12 +473,28 @@ fn main() -> Result<()> {
             }
             TunnelAction::Up { target } => {
                 let id = resolve_tunnel_id(&mut ctrl, &target)?;
-                let t = ctrl.connect_tunnel(id)?;
-                println!(
-                    "Connected `{}` on {} (scoped default route; system gateway untouched)",
-                    t.name,
-                    t.active_interface.as_deref().unwrap_or("?")
-                );
+                let is_ssh = ctrl
+                    .managed_tunnels()
+                    .iter()
+                    .find(|t| t.id == id)
+                    .is_some_and(ManagedTunnel::is_ssh);
+                if is_ssh {
+                    let t = spawn_detached_ssh_tunnel(id)?;
+                    let port = t.active_proxy.as_ref().map(|p| p.port).unwrap_or(0);
+                    println!(
+                        "Connected pure-Rust SSH tunnel `{}` ({}) -> socks5h://127.0.0.1:{port} (pid={})",
+                        t.name,
+                        t.endpoint_summary(),
+                        t.active_pid.unwrap_or(0)
+                    );
+                } else {
+                    let t = ctrl.connect_tunnel(id)?;
+                    println!(
+                        "Connected `{}` on {} (scoped default route; system gateway untouched)",
+                        t.name,
+                        t.active_interface.as_deref().unwrap_or("?")
+                    );
+                }
             }
             TunnelAction::Down { target } => {
                 let id = resolve_tunnel_id(&mut ctrl, &target)?;
@@ -480,33 +628,46 @@ fn main() -> Result<()> {
             let resolved_conn = iface
                 .as_deref()
                 .and_then(|q| catalog.find_by_name_or_interface(q).cloned());
-            let resolved_iface_name = match (&iface, &resolved_conn) {
-                (_, Some(c)) => match &c.interface {
-                    Some(ifn) => Some(ifn.clone()),
-                    None => bail!(
-                        "configured connection `{}` is currently disconnected (bring it up first)",
-                        c.display_label
-                    ),
-                },
-                (Some(raw), None) => Some(raw.clone()),
-                (None, None) => None,
-            };
 
             let (interface_str, egress, connection_id, connection_name) =
-                match (resolved_iface_name, proxy) {
-                    (via, Some(proxy_url)) => {
-                        let mut cfg = ProxyConfig::parse_url(&proxy_url)?;
-                        cfg.via_interface = via.clone();
-                        (via.unwrap_or_default(), EgressTarget::Proxy(cfg), None, None)
-                    }
-                    (Some(name), None) => (
-                        name.clone(),
-                        EgressTarget::Interface { name },
-                        resolved_conn.as_ref().map(|c| c.id),
-                        resolved_conn.as_ref().map(|c| c.name.clone()),
-                    ),
-                    (None, None) => {
-                        bail!("specify --iface <connection-or-interface> or --proxy <http://...|socks5://...>")
+                if let Some(ref c) = resolved_conn
+                    && proxy.is_none()
+                    && let Some(ref proxy_cfg) = c.proxy
+                {
+                    (
+                        String::new(),
+                        EgressTarget::Proxy(proxy_cfg.clone()),
+                        Some(c.id),
+                        Some(c.name.clone()),
+                    )
+                } else {
+                    let resolved_iface_name = match (&iface, &resolved_conn) {
+                        (_, Some(c)) => match &c.interface {
+                            Some(ifn) => Some(ifn.clone()),
+                            None => bail!(
+                                "configured connection `{}` is currently disconnected (bring it up first)",
+                                c.display_label
+                            ),
+                        },
+                        (Some(raw), None) => Some(raw.clone()),
+                        (None, None) => None,
+                    };
+
+                    match (resolved_iface_name, proxy) {
+                        (via, Some(proxy_url)) => {
+                            let mut cfg = ProxyConfig::parse_url(&proxy_url)?;
+                            cfg.via_interface = via.clone();
+                            (via.unwrap_or_default(), EgressTarget::Proxy(cfg), None, None)
+                        }
+                        (Some(name), None) => (
+                            name.clone(),
+                            EgressTarget::Interface { name },
+                            resolved_conn.as_ref().map(|c| c.id),
+                            resolved_conn.as_ref().map(|c| c.name.clone()),
+                        ),
+                        (None, None) => {
+                            bail!("specify --iface <connection-or-interface> or --proxy <http://...|socks5://...>")
+                        }
                     }
                 };
 
@@ -667,4 +828,183 @@ fn truncate(s: &str, max: usize) -> String {
         out.push('…');
         out
     }
+}
+
+/// Parse `[user@]host[:port]` or `[user@][ipv6]:port` for `mord tunnels ssh`.
+fn parse_cli_ssh_target(raw: &str) -> Result<(Option<String>, String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("SSH target cannot be empty");
+    }
+    let (user, host_port) = match trimmed.split_once('@') {
+        Some((u, hp)) => (
+            (!u.trim().is_empty()).then(|| u.trim().to_string()),
+            hp.trim(),
+        ),
+        None => (None, trimmed),
+    };
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let (h, after) = rest
+            .split_once(']')
+            .context("invalid IPv6 SSH host (missing `]`)")?;
+        let port = if let Some(p_str) = after.strip_prefix(':') {
+            Some(p_str.parse::<u16>().context("invalid SSH port")?)
+        } else {
+            None
+        };
+        return Ok((user, h.to_string(), port));
+    }
+    if let Some((h, p_str)) = host_port.rsplit_once(':')
+        && let Ok(p) = p_str.parse::<u16>()
+    {
+        return Ok((user, h.to_string(), Some(p)));
+    }
+    Ok((user, host_port.to_string(), None))
+}
+
+/// Spawn a detached `mord internal-ssh-serve` background helper for `mord tunnels up` so the
+/// pure-Rust SSH proxy stays alive after the CLI exits.
+fn spawn_detached_ssh_tunnel(id: Uuid) -> Result<ManagedTunnel> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let exe = std::env::current_exe().context("failed to locate mord CLI binary")?;
+    let ready_file = std::env::temp_dir().join(format!(
+        "mord-ssh-ready-{}-{}.txt",
+        id.simple(),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&ready_file);
+
+    let mut cmd = Command::new(&exe);
+    cmd.args([
+        "internal-ssh-serve",
+        "--id",
+        &id.to_string(),
+        "--ready-file",
+    ])
+    .arg(&ready_file)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = cmd
+        .spawn()
+        .context("failed to spawn detached SSH tunnel helper")?;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        if let Ok(text) = std::fs::read_to_string(&ready_file) {
+            let trimmed = text.trim();
+            if let Some(err) = trimmed.strip_prefix("ERR:") {
+                let _ = std::fs::remove_file(&ready_file);
+                bail!("{err}");
+            }
+            if trimmed.starts_with("OK:") {
+                let _ = std::fs::remove_file(&ready_file);
+                let store = ConfigStore::open_default()?;
+                let tunnels: Vec<ManagedTunnel> = store.load_all().unwrap_or_default();
+                if let Some(t) = tunnels.into_iter().find(|t| t.id == id) {
+                    return Ok(t);
+                }
+                bail!("SSH tunnel started but could not reload persisted state");
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let _ = std::fs::remove_file(&ready_file);
+            bail!("detached SSH tunnel helper exited early ({status})");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = std::fs::remove_file(&ready_file);
+    bail!("timed out waiting for detached SSH tunnel to connect")
+}
+
+/// Long-running resident process started by `mord tunnels up <ssh-tunnel>`.
+fn run_detached_ssh_tunnel_server(id: Uuid, ready_file: &std::path::Path) -> Result<()> {
+    let store = ConfigStore::open_default()?;
+    let mut tunnels: Vec<ManagedTunnel> = store.load_all().unwrap_or_default();
+    let ssh_cfg = match tunnels.iter().find(|t| t.id == id).and_then(|t| t.ssh.clone()) {
+        Some(cfg) => cfg,
+        None => {
+            let _ = std::fs::write(ready_file, format!("ERR:SSH tunnel {id} not found"));
+            bail!("SSH tunnel {id} not found");
+        }
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+
+    rt.block_on(async move {
+        let proxy = match SshTunnelProxy::start(ssh_cfg).await {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = std::fs::write(ready_file, format!("ERR:{err:#}"));
+                return Err(err);
+            }
+        };
+
+        let proxy_cfg = proxy.proxy_config();
+        let port = proxy_cfg.port;
+        if let Some(t) = tunnels.iter_mut().find(|t| t.id == id) {
+            t.active_interface = None;
+            t.active_proxy = Some(proxy_cfg);
+            t.active_pid = Some(std::process::id());
+            t.connected = true;
+            let _ = store.save_all(&tunnels);
+        }
+        let _ = std::fs::write(ready_file, format!("OK:{port}\n"));
+
+        // Stay resident until SIGTERM/SIGINT or SSH session disconnect.
+        #[cfg(unix)]
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            #[cfg(unix)]
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => break,
+                _ = sigterm.recv() => break,
+                _ = tick.tick() => {
+                    if !proxy.is_alive() {
+                        break;
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => break,
+                _ = tick.tick() => {
+                    if !proxy.is_alive() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        drop(proxy);
+        if let Ok(mut list) = store.load_all::<ManagedTunnel>()
+            && let Some(t) = list.iter_mut().find(|t| t.id == id)
+        {
+            t.connected = false;
+            t.active_proxy = None;
+            t.active_pid = None;
+            let _ = store.save_all(&list);
+        }
+        Ok(())
+    })
 }

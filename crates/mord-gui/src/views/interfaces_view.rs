@@ -5,7 +5,7 @@ use dioxus_icons::lucide::{
 };
 use mord_core::{
     ConnectionCatalog, ConnectionSource, DnsConfig, InterfaceKind, ManagedTunnel,
-    NetworkInterface, RouteScope, VpnControlKind, VpnIntegration,
+    NetworkInterface, RouteScope, VpnControlKind, VpnIntegration, VpnProvider,
 };
 use uuid::Uuid;
 
@@ -92,7 +92,7 @@ pub fn InterfacesView(
             div { class: "panel", style: "margin-bottom: 18px;",
                 div { class: "empty-state", style: "padding: 28px 20px;",
                     h3 { "No configured connections yet" }
-                    p { "Import an AmneziaWG / WireGuard .conf or OpenVPN .ovpn tunnel above, or configure & name any system interface below to start caging applications." }
+                    p { "Import an AmneziaWG / WireGuard .conf, OpenVPN .ovpn, or SSH tunnel above, or configure & name any system interface below to start caging applications." }
                 }
             }
         } else {
@@ -114,7 +114,10 @@ pub fn InterfacesView(
                             .vpn_provider
                             .map(|p| p.css_class())
                             .unwrap_or("badge-nic");
-                        let kind_badge_text = if is_tunnel {
+                        let is_ssh_tunnel = entry.vpn_provider == Some(VpnProvider::Ssh);
+                        let kind_badge_text = if is_ssh_tunnel {
+                            "SSH"
+                        } else if is_tunnel {
                             if is_online { "Scoped" } else { "Tunnel" }
                         } else if let Some(prov) = entry.vpn_provider {
                             prov.short_tag()
@@ -123,10 +126,15 @@ pub fn InterfacesView(
                         } else {
                             "Interface"
                         };
-                        let hover_title = raw_iface
-                            .as_deref()
-                            .map(|ifn| format!("Bound to OS interface {ifn}"))
-                            .unwrap_or_else(|| "Disconnected scoped tunnel".to_string());
+                        let hover_title = if let Some(ref p) = entry.proxy {
+                            format!("Pure-Rust SSH tunnel (SOCKS5 127.0.0.1:{})", p.port)
+                        } else if let Some(ifn) = raw_iface.as_deref() {
+                            format!("Bound to OS interface {ifn}")
+                        } else if is_ssh_tunnel {
+                            "Disconnected SSH tunnel".to_string()
+                        } else {
+                            "Disconnected scoped tunnel".to_string()
+                        };
                         let is_wifi = live_iface
                             .as_ref()
                             .is_some_and(|i| i.kind == InterfaceKind::Wifi);

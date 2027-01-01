@@ -14,11 +14,12 @@ use mord_core::{
     AppLanguage, AppSettings, AppStatus, AppTrafficStats, BindingEnforcement, ConfigStore,
     ConfiguredConnection, ConnectionCatalog, DnsConfig, EgressTarget, EngineHealth, InstalledApp,
     InterfaceBridgeProxy, LaunchProfile, LaunchSpec, LiveBridgePolicy, LogEntry, ManagedApp,
-    ManagedTunnel, NetworkInterface, RouteAction, RouteRule, TunnelHelperStatus, VpnIntegration,
-    VpnProvider, add_scoped_default_route, detect_docker_subnets,
-    detect_openvpn_binary_with_source, detect_wg_binary_with_source, discover_installed_apps,
-    discover_interfaces, discover_vpn_integrations, openvpn_install_hint, provision_amneziawg_go,
-    start_scoped_tunnel, stop_scoped_tunnel, toggle_vpn_integration,
+    ManagedTunnel, NetworkInterface, RouteAction, RouteRule, SshConfigHost, SshTunnelConfig,
+    SshTunnelProxy, TunnelHelperStatus, VpnIntegration, VpnProvider, add_scoped_default_route,
+    detect_docker_subnets, detect_openvpn_binary_with_source, detect_wg_binary_with_source,
+    discover_installed_apps, discover_interfaces, discover_ssh_config_hosts,
+    discover_vpn_integrations, openvpn_install_hint, provision_amneziawg_go, start_scoped_tunnel,
+    stop_scoped_tunnel, toggle_vpn_integration,
 };
 #[cfg(target_os = "macos")]
 use mord_core::AppTarget;
@@ -40,12 +41,14 @@ pub struct MordController {
     logs: Vec<LogEntry>,
     bridge_rt: Option<tokio::runtime::Runtime>,
     bridges: HashMap<Uuid, InterfaceBridgeProxy>,
+    ssh_tunnels: HashMap<Uuid, SshTunnelProxy>,
     traffic_samples: HashMap<Uuid, (u64, u64, Instant)>,
 }
 
 impl Drop for MordController {
     fn drop(&mut self) {
         self.bridges.clear();
+        self.ssh_tunnels.clear();
         if let Some(rt) = self.bridge_rt.take() {
             // Never block in Drop (avoids panicking when dropped inside Dioxus/Tokio async context).
             rt.shutdown_background();
@@ -77,6 +80,7 @@ impl MordController {
             logs: Vec::new(),
             bridge_rt: Some(bridge_rt),
             bridges: HashMap::new(),
+            ssh_tunnels: HashMap::new(),
             traffic_samples: HashMap::new(),
         };
         ctrl.log_info(
@@ -246,6 +250,26 @@ impl MordController {
         let mut tunnels: Vec<ManagedTunnel> = self.store.load_all().unwrap_or_default();
         let mut changed = false;
         for t in &mut tunnels {
+            if t.is_ssh()
+                && let Some(handle) = self.ssh_tunnels.get(&t.id)
+            {
+                if handle.is_alive() {
+                    let proxy_cfg = handle.proxy_config();
+                    if !t.connected || t.active_proxy.as_ref() != Some(&proxy_cfg) {
+                        t.connected = true;
+                        t.active_proxy = Some(proxy_cfg);
+                        changed = true;
+                    }
+                    continue;
+                } else {
+                    self.ssh_tunnels.remove(&t.id);
+                    t.connected = false;
+                    t.active_proxy = None;
+                    t.active_pid = None;
+                    changed = true;
+                    continue;
+                }
+            }
             if t.refresh_live_state() {
                 changed = true;
             }
@@ -254,6 +278,30 @@ impl MordController {
             let _ = self.store.save_all(&tunnels);
         }
         tunnels
+    }
+
+    pub fn ssh_config_hosts(&self) -> Vec<SshConfigHost> {
+        discover_ssh_config_hosts()
+    }
+
+    pub fn import_ssh_tunnel(
+        &mut self,
+        name: String,
+        ssh: SshTunnelConfig,
+    ) -> Result<ManagedTunnel> {
+        let tunnel = ManagedTunnel::from_ssh(name, ssh)?;
+        let mut tunnels: Vec<ManagedTunnel> = self.store.load_all().unwrap_or_default();
+        tunnels.insert(0, tunnel.clone());
+        self.store.save_all(&tunnels)?;
+        self.log_info(
+            "tunnels",
+            format!(
+                "Added SSH tunnel `{}` ({})",
+                tunnel.name,
+                tunnel.endpoint_summary()
+            ),
+        );
+        Ok(tunnel)
     }
 
     pub fn import_tunnel(&mut self, name: String, conf_text: &str) -> Result<ManagedTunnel> {
@@ -286,11 +334,30 @@ impl MordController {
     pub fn delete_tunnel(&mut self, id: Uuid) -> Result<()> {
         let tunnels: Vec<ManagedTunnel> = self.store.load_all().unwrap_or_default();
         if let Some(t) = tunnels.iter().find(|t| t.id == id && t.connected) {
-            let _ = stop_scoped_tunnel(t);
+            if t.is_ssh() {
+                self.stop_ssh_tunnel_runtime(t);
+            } else {
+                let _ = stop_scoped_tunnel(t);
+            }
         }
+        self.ssh_tunnels.remove(&id);
         self.store.delete::<ManagedTunnel>(id)?;
         self.log_info("tunnels", format!("Removed managed tunnel {id}"));
         Ok(())
+    }
+
+    fn stop_ssh_tunnel_runtime(&mut self, tunnel: &ManagedTunnel) {
+        self.ssh_tunnels.remove(&tunnel.id);
+        // If started by an external detached CLI process, signal it cleanly to exit.
+        if let Some(pid) = tunnel.active_pid
+            && pid > 0
+            && pid != std::process::id()
+        {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
     }
 
     pub fn connect_tunnel(&mut self, id: Uuid) -> Result<ManagedTunnel> {
@@ -299,9 +366,41 @@ impl MordController {
             .iter_mut()
             .find(|t| t.id == id)
             .with_context(|| format!("managed tunnel {id} not found"))?;
+
+        if let Some(ssh_cfg) = tunnel.ssh.clone() {
+            self.ssh_tunnels.remove(&id);
+            let rt = self
+                .bridge_rt
+                .as_ref()
+                .context("internal Tokio runtime unavailable for SSH tunnel")?;
+            let proxy = rt.block_on(SshTunnelProxy::start(ssh_cfg))?;
+            let proxy_cfg = proxy.proxy_config();
+            let port = proxy_cfg.port;
+            self.ssh_tunnels.insert(id, proxy);
+
+            tunnel.active_interface = None;
+            tunnel.active_proxy = Some(proxy_cfg);
+            tunnel.active_pid = Some(std::process::id());
+            tunnel.pushed_dns.clear();
+            tunnel.pushed_domains.clear();
+            tunnel.connected = true;
+            let updated = tunnel.clone();
+            self.store.save_all(&tunnels)?;
+            self.log_info(
+                "tunnels",
+                format!(
+                    "Connected pure-Rust SSH tunnel `{}` ({}) -> socks5h://127.0.0.1:{port} (remote DNS, zero root)",
+                    updated.name,
+                    updated.endpoint_summary()
+                ),
+            );
+            return Ok(updated);
+        }
+
         let started = start_scoped_tunnel(tunnel)?;
         let iface = started.interface.clone();
         tunnel.active_interface = Some(started.interface);
+        tunnel.active_proxy = None;
         tunnel.active_pid = if started.pid > 0 {
             Some(started.pid)
         } else {
@@ -338,10 +437,25 @@ impl MordController {
 
     pub fn disconnect_tunnel(&mut self, id: Uuid) -> Result<()> {
         let mut tunnels: Vec<ManagedTunnel> = self.store.load_all().unwrap_or_default();
-        if let Some(tunnel) = tunnels.iter_mut().find(|t| t.id == id) {
-            stop_scoped_tunnel(tunnel)?;
+        if let Some(idx) = tunnels.iter().position(|t| t.id == id) {
+            let is_ssh = tunnels[idx].is_ssh();
+            if is_ssh {
+                let snapshot = tunnels[idx].clone();
+                self.stop_ssh_tunnel_runtime(&snapshot);
+            } else {
+                stop_scoped_tunnel(&tunnels[idx])?;
+            }
+            let tunnel = &mut tunnels[idx];
             let name = tunnel.name.clone();
-            let iface = tunnel.active_interface.take();
+            let endpoint_label = tunnel
+                .active_interface
+                .take()
+                .or_else(|| {
+                    tunnel
+                        .active_proxy
+                        .take()
+                        .map(|p| format!("socks5:{}", p.port))
+                });
             tunnel.active_pid = None;
             tunnel.pushed_dns.clear();
             tunnel.pushed_domains.clear();
@@ -350,8 +464,9 @@ impl MordController {
             self.log_info(
                 "tunnels",
                 format!(
-                    "Disconnected scoped tunnel `{name}` ({})",
-                    iface.as_deref().unwrap_or("none")
+                    "Disconnected {} tunnel `{name}` ({})",
+                    if is_ssh { "SSH" } else { "scoped" },
+                    endpoint_label.as_deref().unwrap_or("none")
                 ),
             );
         }

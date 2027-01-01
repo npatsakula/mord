@@ -197,6 +197,7 @@ tr.selected {
 .badge-vpn-wireguard,
 .badge-vpn-tailscale,
 .badge-vpn-openvpn,
+.badge-vpn-ssh,
 .badge-vpn-warp,
 .badge-vpn-proton,
 .badge-vpn-mullvad,
@@ -251,6 +252,12 @@ tr.selected {
   font-family: var(--font-mono);
 }
 
+.badge-vpn-ssh {
+  background: rgba(20, 184, 166, 0.16) !important;
+  color: #0d9488 !important;
+  font-family: var(--font-mono);
+}
+
 .badge-vpn-warp {
   background: rgba(249, 115, 22, 0.15) !important;
   color: #ea580c !important;
@@ -279,6 +286,7 @@ tr.selected {
   .badge-vpn-wireguard { color: #f87171 !important; }
   .badge-vpn-tailscale { color: #a5b4fc !important; }
   .badge-vpn-openvpn { color: #fb923c !important; }
+  .badge-vpn-ssh { color: #2dd4bf !important; }
   .badge-vpn-warp { color: #fdba74 !important; }
   .badge-vpn-proton { color: #c4b5fd !important; }
   .badge-vpn-mullvad { color: #4ade80 !important; }

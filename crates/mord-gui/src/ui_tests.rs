@@ -355,7 +355,7 @@ fn test_interfaces_view_splits_configured_and_unconfigured_and_disambiguates_dup
     // Unconfigured interface appears in the lower table with Configure button
     assert!(html.contains("en0"));
     assert!(html.contains("Configure"));
-    assert!(html.contains("Import .conf / .ovpn"));
+    assert!(html.contains("Add VPN / SSH Tunnel"));
     assert!(html.contains("Cage App"));
     assert!(html.contains("Scoped Route"));
 }
@@ -464,8 +464,10 @@ async fn test_modals_and_drawer_render_cleanly() {
             }
             ImportTunnelModal {
                 open: true,
+                ssh_hosts: vec![],
                 on_close: |_| {},
                 on_import: |_| {},
+                on_import_ssh: |_| {},
             }
             ConfigDrawer {
                 app: Some(sample_managed_app()),
@@ -502,7 +504,8 @@ async fn test_modals_and_drawer_render_cleanly() {
     assert!(html.contains("Name Connection"));
     assert!(html.contains("OS Interface"));
     assert!(html.contains("Save Connection"));
-    assert!(html.contains("Import Scoped VPN Tunnel"));
+    assert!(html.contains("Import Scoped Tunnel"));
+    assert!(html.contains("SSH Tunnel (russh)"));
     assert!(html.contains("Google Chrome"));
     assert!(html.contains("Interface Bridge (IP_BOUND_IF)"));
     assert!(html.contains("Downloaded"));
@@ -656,6 +659,7 @@ fn test_all_brand_and_vpn_icons_render_svgs() {
             VpnProvider::WireGuard,
             VpnProvider::Tailscale,
             VpnProvider::OpenVpn,
+            VpnProvider::Ssh,
             VpnProvider::Mullvad,
             VpnProvider::CloudflareWarp,
             VpnProvider::ProtonVpn,
@@ -678,7 +682,61 @@ fn test_all_brand_and_vpn_icons_render_svgs() {
         }
     }
     let html = render_app(app);
-    assert!(html.matches("<svg").count() >= 16);
+    assert!(html.matches("<svg").count() >= 17);
+}
+
+#[test]
+fn test_ssh_tunnel_renders_in_connections_view_and_import_modal() {
+    fn app() -> Element {
+        let mut ssh_tunnel = mord_core::ManagedTunnel::from_ssh(
+            "Prod Bastion".into(),
+            mord_core::SshTunnelConfig {
+                host: "203.0.113.10".into(),
+                port: 2222,
+                username: "deploy".into(),
+                auth: mord_core::SshAuthMethod::Agent,
+                proxy_jump: Some("jump.corp".into()),
+                trust_on_first_use: true,
+                keepalive_secs: 15,
+            },
+        )
+        .unwrap();
+        ssh_tunnel.connected = true;
+        ssh_tunnel.active_proxy = Some(mord_core::ProxyConfig {
+            protocol: mord_core::ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 49152,
+            username: None,
+            password: None,
+            via_interface: None,
+        });
+        let catalog = ConnectionCatalog::build(&[], std::slice::from_ref(&ssh_tunnel), &[]);
+        rsx! {
+            InterfacesView {
+                catalog,
+                tunnels: vec![ssh_tunnel],
+                vpns: vec![],
+                interfaces: vec![],
+                query: String::new(),
+                filter: "active",
+                on_query_change: |_| {},
+                on_filter_change: |_| {},
+                on_open_import: |_| {},
+                on_open_configure: |_| {},
+                on_cage_connection: |_| {},
+                on_toggle_tunnel: |_| {},
+                on_delete_tunnel: |_| {},
+                on_delete_connection: |_| {},
+                on_toggle_vpn: |_| {},
+                on_add_scoped_route: |_| {},
+            }
+        }
+    }
+    let html = render_app(app);
+    assert!(html.contains("Prod Bastion"));
+    assert!(html.contains("deploy@203.0.113.10:2222"));
+    assert!(html.contains("Connected (SOCKS5 :49152)"));
+    assert!(html.contains("badge-vpn-ssh"));
 }
 
 /// Generates full-fidelity HTML snapshots of every Mord screen (with all stylesheets)
