@@ -6,7 +6,7 @@
 
 <p align="center">
   <em>Gaoler of the Sky Cells.</em><br>
-  Bind individual desktop and CLI apps to a specific VPN tunnel, network interface, or proxy — without rerouting the rest of your machine.
+  Lock individual desktop and CLI apps to a specific VPN tunnel, SSH bastion, network interface, or proxy — without rerouting the rest of your machine.
 </p>
 
 <p align="center">
@@ -18,23 +18,31 @@
 
 ---
 
-Most VPN clients take over your entire default route or force you to maintain fragile split-tunnel lists. Mord takes the opposite approach: leave host routing alone, name the connections you care about, and lock specific apps into them.
+## Why Mord
 
-Built in Rust with Dioxus Desktop for **macOS**, **Linux GNOME**, and **Linux KDE**.
+Forcing applications onto the right network in corporate or multi-VPN environments shouldn't be a chore. Some apps ignore `HTTP_PROXY`, others have no proxy support at all, and many spawn helper or child processes that quietly drop environment variables and connect straight over your default route. On the flip side, running untrusted software shouldn't grant it unrestricted access to every corporate VPN, LAN, and private subnet attached to your machine.
+
+Manual `ip netns exec ...` scripts, veth pairs, policy routing tables, and custom DNS namespaces are not a solution for a civilized age — getting them genuinely leak-free is brittle and well beyond what most people should have to configure by hand.
+
+Mord leaves host routing untouched, lets you name the networks and tunnels you care about, and cages individual apps (along with their child processes and DNS) inside them. Built in Rust with Dioxus Desktop for **macOS**, **Linux GNOME**, and **Linux KDE**.
 
 ## What it does
 
-- **Scoped VPN tunnels without touching system traffic.** Import a standard WireGuard or AmneziaWG (1.x, 2.x, and 3.0/3.1 with `HeaderProtectionKey`, `RandomTrailers`, `DisableCookies`) `.conf` file. Mord brings it up strictly `-ifscope` on macOS (or in an isolated routing table on Linux) and coexists alongside the AmneziaVPN client.
-- **Per-app interface binding and scoped DNS.** Caged apps route through a dedicated local HTTP/SOCKS5 bridge pinned with `IP_BOUND_IF` / `SO_BINDTODEVICE`, with per-interface DNS resolution, automatic encrypted DoH (`TCP:443`) fallback if another firewall blocks port 53, and isolated browser profiles so Chromium/Electron/Firefox instances never collide.
-- **Moon Door (fail-closed kill-switch).** If the bound tunnel drops, traffic fails closed instead of silently leaking over Wi-Fi.
-- **Named connections, reusable Warrants, and live telemetry.** Configure raw OS interfaces (`en0`, `utun6`) under human-readable names, save app + connection + DNS presets as Warrants, and inspect live download/upload traffic, throughput, active connections, and process trees from the GUI or menu-bar tray.
-- **Native OS logging.** Streams structured `tracing` events to Apple Unified Logging (`os_log`) on macOS and `systemd-journald` on Linux.
+- **Scoped VPN & SSH tunnels without hijacking host traffic.**
+  - **AmneziaWG (v1.x–v3.1) & WireGuard (`.conf`)**: brought up strictly `-ifscope` on macOS or in an isolated routing table on Linux; coexists alongside the AmneziaVPN client.
+  - **OpenVPN (`.ovpn`)**: runs with `--route-noexec` and ignores `redirect-gateway`, capturing server-pushed DNS per tunnel.
+  - **Pure-Rust SSH tunnels (`russh`)**: dynamic SOCKS5/HTTP tunneling with zero root privileges, `~/.ssh/config` import, `ssh-agent` / key-file / password auth, multi-hop `ProxyJump` bastions, `known_hosts` MITM verification, and remote DNS resolution.
+- **Per-app binding, split routing, and live hot-swap.** Route an app through one default tunnel while carving out explicit exceptions — e.g. one-click local Docker bridge access, a secondary corporate VPN for `*.corp.internal`, or blocked CIDRs/domains. Change rules on the fly or **Seal the Sky Cell** to cut active sockets and block all egress until you finish reconfiguring.
+- **Fail-closed isolation (Moon Door) & scoped DNS.** If the bound interface drops, traffic fails closed instead of leaking over Wi-Fi. DNS stays pinned to the bound interface (with automatic DoH `TCP:443` fallback when port 53 is blocked, and per-app mount-namespace `/etc/resolv.conf` on Linux).
+- **Native OS APIs & telemetry.** Talks directly to kernel and OS APIs (`rtnetlink`, `NETLINK_SOCK_DIAG` / `SOCK_DESTROY`, `zbus` D-Bus for NetworkManager & `systemd-resolved`, `SCDynamicStore`, BSD `PF_ROUTE`, typed `nft -j`, `os_log`, and `systemd-journald`). Tracks live RX/TX traffic, throughput, process trees, and reusable launch presets (**Warrants**) across 6 languages (`en`, `zh`, `ar` RTL, `hi`, `ru`, `pt`).
 
 ## Install
 
+Prebuilt packages are published on [GitHub Releases](https://github.com/npatsakula/mord/releases) and bundle `amneziawg-go` so scoped WireGuard/AmneziaWG tunnels work out of the box.
+
 ### macOS
 
-Download `Mord-<version>-arm64.dmg` (or `x86_64`) from [Releases](https://github.com/npatsakula/mord/releases) and drag **Mord.app** into `/Applications`.
+Download `Mord-<version>-arm64.dmg` (Apple Silicon) or `Mord-<version>-x86_64.dmg` (Intel) from [Releases](https://github.com/npatsakula/mord/releases) and drag **Mord.app** into `/Applications`.
 
 Optional CLI symlink:
 
@@ -42,40 +50,64 @@ Optional CLI symlink:
 ln -sf /Applications/Mord.app/Contents/Helpers/mord /usr/local/bin/mord
 ```
 
-### Linux (GNOME & KDE)
+### Ubuntu / Debian (`.deb`)
 
-Download the tarball from [Releases](https://github.com/npatsakula/mord/releases) and run the bundled installer (installs `mord-gui`, `mord`, `mordd`, desktop entry, icons, and systemd service):
+Installs `mord-gui`, `mord`, the `mordd` systemd socket/service, Polkit rules, desktop launcher, and bundled `amneziawg-go`:
 
 ```sh
-tar -xzf mord-0.1.0-linux-$(uname -m).tar.gz
-sudo ./mord-0.1.0-linux-$(uname -m)/install.sh
+sudo apt install ./mord_<version>_amd64.deb   # or arm64
+```
+
+### Linux Portable (`.AppImage`)
+
+No installation required (runs in Bridge Mode; bundles `amneziawg-go`):
+
+```sh
+chmod +x Mord-<version>-x86_64.AppImage       # or aarch64
+./Mord-<version>-x86_64.AppImage
+```
+
+### Other Linux distros (`.tar.gz`)
+
+```sh
+tar -xzf mord-<version>-linux-$(uname -m).tar.gz
+sudo ./mord-<version>-linux-$(uname -m)/install.sh
 ```
 
 ### Build from source
 
-Requires Rust (2024 edition) and [`dioxus-cli`](https://dioxuslabs.com/learn/0.7/getting_started) (`dx`).
+Requires Rust (2024 edition), Go (only if bundling `amneziawg-go`), and [`dioxus-cli`](https://dioxuslabs.com/learn/0.7/getting_started) (`dx`, macOS bundle).
 
 ```sh
-# macOS release app + styled DMG
+# macOS .app + styled DMG
 ./scripts/package-macos.sh
 
-# Linux release archive
+# Linux packages (.deb, .AppImage, or .tar.gz)
+./scripts/package-deb.sh
+./scripts/package-appimage.sh
 ./scripts/package-linux.sh
 ```
 
 ## CLI
 
 ```sh
-# Name an interface or import a scoped AmneziaWG / WireGuard tunnel
+# Name an OS interface, import a VPN tunnel, or add an SSH bastion
 mord connections add "Home Wi-Fi" en0
 mord tunnels import "Work Amnezia" ~/work.conf
+mord tunnels import "Corp OpenVPN" ~/corp.ovpn -u alice -p secret
+mord tunnels ssh-hosts
+mord tunnels ssh-import prod-bastion
+
+# Bring a tunnel up (SSH requires no root; VPN adds scoped routes only)
 mord tunnels up "Work Amnezia"
+mord tunnels up prod-bastion
 
-# Cage a command on a named connection or proxy
-mord launch --iface "Work Amnezia" -- /usr/bin/curl https://ifconfig.me
-mord launch --proxy socks5://127.0.0.1:1080 -- /usr/bin/curl https://ifconfig.me
+# Cage a command with optional Docker access & split rules
+mord launch --iface "Work Amnezia" --allow-docker -- /usr/bin/curl https://ifconfig.me
+mord launch --iface prod-bastion -- /usr/bin/curl https://ifconfig.me
+mord launch --iface "Work Amnezia" --route "*.corp.internal=iface:utun5" --sealed -- firefox
 
-# Inspect running prisoners and traffic
+# Inspect running cells and live traffic
 mord ps
 mord status
 ```
@@ -96,21 +128,21 @@ journalctl -u mordd -f
 | Mode | Platforms | Requirements | Coverage |
 | :--- | :--- | :--- | :--- |
 | **Bridge Mode** | macOS, Linux | None (default) | Browsers, Electron apps, proxy-aware CLI & desktop apps via `IP_BOUND_IF` / `SO_BINDTODEVICE` + scoped DNS + Moon Door |
-| **Kernel Mode** | Linux (`mordd`) | Root / systemd | All binaries via cgroup v2 + `nftables` policy routing + mount-namespace `/etc/resolv.conf` |
+| **Kernel Mode** | Linux (`mordd`) | Root / systemd + Polkit | All binaries and child processes via cgroup v2 + `nftables` + `rtnetlink` policy routing + `NETLINK_SOCK_DIAG` socket severing + mount-namespace `/etc/resolv.conf` |
 | **Kernel Mode** | macOS (`MordNetworkExtension`) | Apple Developer ID | All binaries via `NETransparentProxyProvider` + `NEDNSProxyProvider` (see [`macos/MordNetworkExtension`](macos/MordNetworkExtension/README.md)) |
 
 ## Workspace layout
 
 | Path | Role |
 | :--- | :--- |
-| `crates/mord-core` | Interface/VPN/DNS discovery, AmneziaWG & WireGuard parser/runner, metered bridge proxy, typed storage, native OS logging |
+| `crates/mord-core` | Native interface/VPN/DNS discovery (`SCDynamicStore`, `PF_ROUTE`, `rtnetlink`, `zbus`), AmneziaWG/WireGuard/OpenVPN/SSH (`russh`) tunnels, split-routing metered bridge, typed storage, native OS logging |
 | `crates/mord-backend` | Cross-platform `MordController` bridging GUI/CLI with OS engines |
-| `crates/mord-gui` | Dioxus 0.7 desktop UI (`dioxus-stores` + `dioxus-primitives`) and tray icon |
+| `crates/mord-gui` | Dioxus 0.7 desktop UI (`dioxus-stores`, `dioxus-primitives`, `dioxus-i18n`) and tray icon |
 | `crates/mord-cli` | `mord` command-line client |
-| `crates/mord-daemon` | Privileged Linux `mordd` daemon |
-| `crates/mord-linux` | cgroup v2, `nftables`, `ip rule`, `SO_BINDTODEVICE` DNS forwarder |
+| `crates/mord-daemon` | Privileged Linux `mordd` daemon with systemd socket activation and `SO_PEERCRED` auth |
+| `crates/mord-linux` | cgroup v2, `nftables` (`nft -f` / `nft -j`), `rtnetlink`, `NETLINK_SOCK_DIAG`, mount-namespace DNS |
 | `crates/mord-macos` | Process launcher, isolated browser profiles, `MordNetworkExtension` IPC |
-| `crates/mord-hostile` | Red-team escape tester and integration harness (`cargo test --workspace`) |
+| `crates/mord-hostile` | Red-team escape tester and integration harness |
 | `macos/MordNetworkExtension` | Optional Swift `NETransparentProxy` + `NEDNSProxy` System Extension |
 
 ## Testing
@@ -119,16 +151,10 @@ journalctl -u mordd -f
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Linux full kernel-cage escape test (requires root / CAP_NET_ADMIN)
-sudo ./scripts/test-linux-cage.sh
+# Linux privileged kernel-cage suite (veth netns, cgroup v2, nftables, rtnetlink, SOCK_DESTROY)
+sudo cargo test -p mord-linux --test kernel_isolation -- --ignored --test-threads=1
 ```
-
-## CI / Releases
-
-- Pushing a PR runs clippy, the full workspace test suite, and an unsigned `xcodebuild` check of `MordNetworkExtension` on `ubuntu-24.04` and `macos-15`.
-- Tagging a release (`git tag v0.1.0 && git push --tags`) builds macOS `arm64` + `x86_64` DMGs and Linux `x86_64` + `aarch64` tarballs and attaches them to a GitHub Release.
-- To enable Apple Developer ID signing, embedded `MordNetworkExtension`, and notarization in CI, add `APPLE_DEVELOPER_CERT_P12_BASE64`, `APPLE_DEVELOPER_CERT_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_APP_PROVISIONING_PROFILE_BASE64`, `APPLE_EXT_PROVISIONING_PROFILE_BASE64`, `APPLE_ID`, and `APPLE_APP_SPECIFIC_PASSWORD` as repository secrets.
 
 ## License
 
-Dual-licensed under [MIT](https://opensource.org/licenses/MIT) or [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0), at your option.
+Dual-licensed under [MIT](https://opensource.org/licenses/MIT) or [Apache-2.0](https://opensource.org/licenses/Apache-2.0), at your option.
