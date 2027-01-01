@@ -47,8 +47,12 @@ pub fn discover_interfaces() -> Result<Vec<NetworkInterface>> {
         {
             iface.vpn_provider = Some(mt.provider);
             iface.vpn_service_name = Some(format!("{} (Mord Scoped)", mt.name));
-            if !mt.config.dns.is_empty() {
-                iface.dns_servers = mt.config.dns.clone();
+            let (eff_dns, eff_domains) = mt.effective_dns();
+            if !eff_dns.is_empty() {
+                iface.dns_servers = eff_dns;
+            }
+            if !eff_domains.is_empty() {
+                iface.dns_domains = eff_domains;
             }
         } else {
             let (provider, service_name) = infer_interface_vpn_metadata(iface, &vpn_integrations);

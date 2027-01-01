@@ -355,7 +355,7 @@ fn test_interfaces_view_splits_configured_and_unconfigured_and_disambiguates_dup
     // Unconfigured interface appears in the lower table with Configure button
     assert!(html.contains("en0"));
     assert!(html.contains("Configure"));
-    assert!(html.contains("Import .conf"));
+    assert!(html.contains("Import .conf / .ovpn"));
     assert!(html.contains("Cage App"));
     assert!(html.contains("Scoped Route"));
 }
@@ -502,7 +502,7 @@ async fn test_modals_and_drawer_render_cleanly() {
     assert!(html.contains("Name Connection"));
     assert!(html.contains("OS Interface"));
     assert!(html.contains("Save Connection"));
-    assert!(html.contains("Import Scoped AmneziaWG / WireGuard Tunnel"));
+    assert!(html.contains("Import Scoped VPN Tunnel"));
     assert!(html.contains("Google Chrome"));
     assert!(html.contains("Interface Bridge (IP_BOUND_IF)"));
     assert!(html.contains("Downloaded"));

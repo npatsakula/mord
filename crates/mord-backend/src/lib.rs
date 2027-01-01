@@ -15,9 +15,10 @@ use mord_core::{
     ConfiguredConnection, ConnectionCatalog, DnsConfig, EgressTarget, EngineHealth, InstalledApp,
     InterfaceBridgeProxy, LaunchProfile, LaunchSpec, LiveBridgePolicy, LogEntry, ManagedApp,
     ManagedTunnel, NetworkInterface, RouteAction, RouteRule, TunnelHelperStatus, VpnIntegration,
-    VpnProvider, add_scoped_default_route, detect_docker_subnets, detect_wg_binary_with_source,
-    discover_installed_apps, discover_interfaces, discover_vpn_integrations,
-    provision_amneziawg_go, start_scoped_tunnel, stop_scoped_tunnel, toggle_vpn_integration,
+    VpnProvider, add_scoped_default_route, detect_docker_subnets,
+    detect_openvpn_binary_with_source, detect_wg_binary_with_source, discover_installed_apps,
+    discover_interfaces, discover_vpn_integrations, openvpn_install_hint, provision_amneziawg_go,
+    start_scoped_tunnel, stop_scoped_tunnel, toggle_vpn_integration,
 };
 #[cfg(target_os = "macos")]
 use mord_core::AppTarget;
@@ -256,7 +257,17 @@ impl MordController {
     }
 
     pub fn import_tunnel(&mut self, name: String, conf_text: &str) -> Result<ManagedTunnel> {
-        let tunnel = ManagedTunnel::from_conf(name, conf_text)?;
+        self.import_tunnel_with_auth(name, conf_text, None, None)
+    }
+
+    pub fn import_tunnel_with_auth(
+        &mut self,
+        name: String,
+        conf_text: &str,
+        username: Option<String>,
+        password: Option<String>,
+    ) -> Result<ManagedTunnel> {
+        let tunnel = ManagedTunnel::from_conf_with_auth(name, conf_text, username, password)?;
         let mut tunnels: Vec<ManagedTunnel> = self.store.load_all().unwrap_or_default();
         tunnels.insert(0, tunnel.clone());
         self.store.save_all(&tunnels)?;
@@ -266,7 +277,7 @@ impl MordController {
                 "Imported scoped {} tunnel `{}` (endpoint {})",
                 tunnel.provider.display_name(),
                 tunnel.name,
-                tunnel.config.peer_endpoint
+                tunnel.endpoint_summary()
             ),
         );
         Ok(tunnel)
@@ -288,16 +299,36 @@ impl MordController {
             .iter_mut()
             .find(|t| t.id == id)
             .with_context(|| format!("managed tunnel {id} not found"))?;
-        let (iface, pid) = start_scoped_tunnel(tunnel)?;
-        tunnel.active_interface = Some(iface.clone());
-        tunnel.active_pid = if pid > 0 { Some(pid) } else { None };
+        let started = start_scoped_tunnel(tunnel)?;
+        let iface = started.interface.clone();
+        tunnel.active_interface = Some(started.interface);
+        tunnel.active_pid = if started.pid > 0 {
+            Some(started.pid)
+        } else {
+            None
+        };
+        tunnel.pushed_dns = started.pushed_dns;
+        tunnel.pushed_domains = started.pushed_domains;
         tunnel.connected = true;
         let updated = tunnel.clone();
         self.store.save_all(&tunnels)?;
+        let dns_note = if updated.pushed_dns.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", pushed DNS: {}",
+                updated
+                    .pushed_dns
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         self.log_info(
             "tunnels",
             format!(
-                "Connected scoped {} tunnel `{}` on {iface} (system routing untouched)",
+                "Connected scoped {} tunnel `{}` on {iface} (system routing untouched{dns_note})",
                 updated.provider.display_name(),
                 updated.name
             ),
@@ -312,6 +343,8 @@ impl MordController {
             let name = tunnel.name.clone();
             let iface = tunnel.active_interface.take();
             tunnel.active_pid = None;
+            tunnel.pushed_dns.clear();
+            tunnel.pushed_domains.clear();
             tunnel.connected = false;
             self.store.save_all(&tunnels)?;
             self.log_info(
@@ -381,6 +414,15 @@ impl MordController {
     /// System Installed, or Missing).
     pub fn tunnel_helper_status(&self) -> TunnelHelperStatus {
         detect_wg_binary_with_source(VpnProvider::Amnezia)
+    }
+
+    /// Inspect where the `openvpn` binary is resolved from for scoped `.ovpn` tunnels.
+    pub fn openvpn_helper_status(&self) -> TunnelHelperStatus {
+        detect_openvpn_binary_with_source()
+    }
+
+    pub fn openvpn_install_hint(&self) -> &'static str {
+        openvpn_install_hint()
     }
 
     /// Lazily download (or build via Go) `amneziawg-go` into Mord's managed helper directory.

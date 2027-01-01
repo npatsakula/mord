@@ -45,7 +45,7 @@ enum Commands {
         #[command(subcommand)]
         action: ConnectionAction,
     },
-    /// Manage Mord-owned scoped AmneziaWG / WireGuard tunnels (never touch OS default gateway)
+    /// Manage Mord-owned scoped AmneziaWG / WireGuard / OpenVPN tunnels (never touch OS default gateway)
     Tunnels {
         #[command(subcommand)]
         action: TunnelAction,
@@ -130,16 +130,22 @@ enum ConnectionAction {
 
 #[derive(Subcommand)]
 enum TunnelAction {
-    /// List imported scoped AmneziaWG / WireGuard tunnels
+    /// List imported scoped AmneziaWG / WireGuard / OpenVPN tunnels
     List,
-    /// Import an AmneziaWG or WireGuard .conf file
+    /// Import an AmneziaWG/WireGuard `.conf` or OpenVPN `.ovpn` file
     Import {
-        /// Friendly name for this tunnel (e.g. "Work Amnezia")
+        /// Friendly name for this tunnel (e.g. "Work Amnezia", "Corp OpenVPN")
         name: String,
-        /// Path to the .conf file
+        /// Path to the `.conf` or `.ovpn` file
         conf: PathBuf,
+        /// Optional username for OpenVPN profiles with `auth-user-pass`
+        #[arg(short = 'u', long)]
+        username: Option<String>,
+        /// Optional password for OpenVPN profiles with `auth-user-pass`
+        #[arg(short = 'p', long)]
+        password: Option<String>,
     },
-    /// Bring a scoped tunnel UP (adds only `-ifscope` route; leaves OS traffic untouched)
+    /// Bring a scoped tunnel UP (adds only `-ifscope` / table route; leaves OS traffic untouched)
     Up {
         /// Tunnel name or UUID prefix
         target: String,
@@ -154,7 +160,7 @@ enum TunnelAction {
         /// Tunnel name or UUID prefix
         target: String,
     },
-    /// Check or lazily download `amneziawg-go` into Mord's managed helper directory
+    /// Check or lazily download `amneziawg-go` and inspect OpenVPN helper availability
     Setup,
 }
 
@@ -293,7 +299,9 @@ fn main() -> Result<()> {
                 let tunnels = ctrl.managed_tunnels();
                 if tunnels.is_empty() {
                     println!("No Mord-managed scoped tunnels imported yet.");
-                    println!("Import one with: mord tunnels import \"Work Amnezia\" /path/to/amnezia.conf");
+                    println!(
+                        "Import one with: mord tunnels import \"Work VPN\" /path/to/tunnel.conf (or .ovpn)"
+                    );
                     return Ok(());
                 }
                 println!(
@@ -308,21 +316,27 @@ fn main() -> Result<()> {
                         truncate(&t.name, 19),
                         if t.connected { "Connected" } else { "Stopped" },
                         t.active_interface.as_deref().unwrap_or("-"),
-                        t.config.peer_endpoint
+                        t.endpoint_summary()
                     );
                 }
             }
-            TunnelAction::Import { name, conf } => {
+            TunnelAction::Import {
+                name,
+                conf,
+                username,
+                password,
+            } => {
                 let raw = std::fs::read_to_string(&conf)
                     .with_context(|| format!("failed reading {}", conf.display()))?;
-                let t = ctrl.import_tunnel(name, &raw)?;
+                let t = ctrl.import_tunnel_with_auth(name, &raw, username, password)?;
+                let (dns, _) = t.effective_dns();
                 println!(
                     "Imported {} scoped tunnel `{}` (id={}, endpoint={}, dns={:?})",
                     t.provider.display_name(),
                     t.name,
                     &t.id.to_string()[..8],
-                    t.config.peer_endpoint,
-                    t.config.dns
+                    t.endpoint_summary(),
+                    dns
                 );
             }
             TunnelAction::Up { target } => {
@@ -367,6 +381,19 @@ fn main() -> Result<()> {
                             .map(|p| p.display().to_string())
                             .unwrap_or_default(),
                         status.source.label()
+                    );
+                }
+                let ovpn = ctrl.openvpn_helper_status();
+                if let Some(p) = ovpn.path {
+                    println!(
+                        "OpenVPN helper ready: {} ({})",
+                        p.display(),
+                        ovpn.source.label()
+                    );
+                } else {
+                    println!(
+                        "OpenVPN helper: not installed ({})",
+                        ctrl.openvpn_install_hint()
                     );
                 }
             }

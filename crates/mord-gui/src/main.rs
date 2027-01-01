@@ -740,11 +740,16 @@ fn MordWorkspace() -> Element {
             ImportTunnelModal {
                 open: ui.show_import_tunnel()(),
                 on_close: move |_| ui.show_import_tunnel().set(false),
-                on_import: move |(name, conf): (String, String)| {
+                on_import: move |(name, conf, username, password): (
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                )| {
                     let res = ctrl_import_tun
                         .lock()
                         .ok()
-                        .map(|mut g| g.import_tunnel(name, &conf));
+                        .map(|mut g| g.import_tunnel_with_auth(name, &conf, username, password));
                     match res {
                         Some(Ok(t)) => {
                             ui.show_import_tunnel().set(false);

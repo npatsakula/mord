@@ -175,13 +175,14 @@ impl ConnectionCatalog {
             } else {
                 "Ready (Disconnected)".to_string()
             };
-            let subtitle = format!("Mord Scoped • {}", t.config.peer_endpoint);
-            let default_dns = if t.config.dns.is_empty() {
+            let subtitle = format!("Mord Scoped • {}", t.endpoint_summary());
+            let (eff_dns, eff_domains) = t.effective_dns();
+            let default_dns = if eff_dns.is_empty() {
                 DnsConfig::InterfaceDefault
             } else {
                 DnsConfig::Custom {
-                    servers: t.config.dns.clone(),
-                    search_domains: Vec::new(),
+                    servers: eff_dns,
+                    search_domains: eff_domains,
                 }
             };
 

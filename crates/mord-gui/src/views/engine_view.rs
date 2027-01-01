@@ -2,7 +2,8 @@ use dioxus::prelude::*;
 use dioxus_i18n::t;
 use dioxus_icons::lucide::{Download, RefreshCw};
 use mord_core::{
-    EngineHealth, LogEntry, VpnProvider, detect_wg_binary_with_source, system_log_info,
+    EngineHealth, LogEntry, VpnProvider, detect_openvpn_binary_with_source,
+    detect_wg_binary_with_source, openvpn_install_hint, system_log_info,
 };
 
 use crate::components::badge::{Badge, BadgeVariant};
@@ -17,6 +18,7 @@ pub fn EngineView(
 ) -> Element {
     let sys_log = system_log_info("gui");
     let wg_helper = detect_wg_binary_with_source(VpnProvider::Amnezia);
+    let ovpn_helper = detect_openvpn_binary_with_source();
     let is_macos = cfg!(target_os = "macos");
     let in_applications = is_macos
         && std::env::current_exe()
@@ -85,6 +87,20 @@ pub fn EngineView(
                                 "{p.display()}"
                             } else {
                                 "{wg_helper.managed_dir.display()} (auto-downloads on first tunnel)"
+                            }
+                        }
+                    }
+                    div { class: "kv-row",
+                        span { class: "kv-key", "OpenVPN Helper" }
+                        div { style: "display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end;",
+                            Badge {
+                                class: if ovpn_helper.available { "badge-green" } else { "badge-nic" },
+                                variant: BadgeVariant::Outline,
+                                if let Some(ref p) = ovpn_helper.path {
+                                    "openvpn • {ovpn_helper.source.label()} ({p.display()})"
+                                } else {
+                                    "Not installed — {openvpn_install_hint()}"
+                                }
                             }
                         }
                     }

@@ -92,7 +92,7 @@ pub fn InterfacesView(
             div { class: "panel", style: "margin-bottom: 18px;",
                 div { class: "empty-state", style: "padding: 28px 20px;",
                     h3 { "No configured connections yet" }
-                    p { "Import an AmneziaWG / WireGuard .conf tunnel above, or configure & name any system interface below to start caging applications." }
+                    p { "Import an AmneziaWG / WireGuard .conf or OpenVPN .ovpn tunnel above, or configure & name any system interface below to start caging applications." }
                 }
             }
         } else {
