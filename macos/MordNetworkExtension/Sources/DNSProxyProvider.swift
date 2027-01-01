@@ -6,7 +6,7 @@ import os.log
 /// macOS `NEDNSProxyProvider` that intercepts per-application DNS queries (which otherwise
 /// originate from `mDNSResponder`) and forwards queries from Mord-managed apps over
 /// `IP_BOUND_IF`-bound sockets to the bound VPN/interface's DNS servers.
-public final class DNSProxyProvider: NEDNSProxyProvider {
+public final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
     private let logger = Logger(subsystem: "io.mord.jailer", category: "DNSProxy")
     private let dnsQueue = DispatchQueue(label: "io.mord.dns.io", attributes: .concurrent)
 
@@ -70,6 +70,7 @@ public final class DNSProxyProvider: NEDNSProxyProvider {
 
             let targetIface = rule.interface ?? rule.proxy?.viaInterface ?? ""
             guard !targetIface.isEmpty else { return }
+            let logger = self?.logger
             for (query, originalEndpoint) in datagrams {
                 self?.dnsQueue.async {
                     for dnsServer in rule.resolvedDns {
@@ -83,7 +84,7 @@ public final class DNSProxyProvider: NEDNSProxyProvider {
                             return
                         }
                     }
-                    self?.logger.warning("DNS lookup failed on \(targetIface, privacy: .public) across \(rule.resolvedDns.count) servers")
+                    logger?.warning("DNS lookup failed on \(targetIface, privacy: .public) across \(rule.resolvedDns.count) servers")
                 }
             }
 

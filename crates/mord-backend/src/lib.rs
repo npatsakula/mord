@@ -11,13 +11,15 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use mord_core::{
-    AppStatus, AppTarget, AppTrafficStats, BindingEnforcement, ConfigStore, ConfiguredConnection,
+    AppStatus, AppTrafficStats, BindingEnforcement, ConfigStore, ConfiguredConnection,
     ConnectionCatalog, DnsConfig, EgressTarget, EngineHealth, InstalledApp, InterfaceBridgeProxy,
     LaunchProfile, LaunchSpec, LogEntry, ManagedApp, ManagedTunnel, NetworkInterface,
     VpnIntegration, VpnProvider, add_scoped_default_route, discover_installed_apps,
     discover_interfaces, discover_vpn_integrations, start_scoped_tunnel, stop_scoped_tunnel,
     toggle_vpn_integration,
 };
+#[cfg(target_os = "macos")]
+use mord_core::AppTarget;
 #[cfg(target_os = "linux")]
 use mord_core::{IpcRequest, IpcResponse, default_socket_path};
 use uuid::Uuid;

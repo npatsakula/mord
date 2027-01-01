@@ -12,29 +12,29 @@ import os.log
 ///  - Hardcoded UDP:53 queries (e.g., to 8.8.8.8) are transparently redirected to `rule.resolvedDns`.
 ///  - Direct DoT (TCP:853) is blocked when kill-switch + scoped DNS are active.
 ///  - Fails closed when kill-switch is enabled and target interface/proxy fails.
-public final class TransparentProxyProvider: NETransparentProxyProvider {
+public final class TransparentProxyProvider: NETransparentProxyProvider, @unchecked Sendable {
     private let logger = Logger(subsystem: "io.mord.jailer", category: "TransparentProxy")
     private let ioQueue = DispatchQueue(label: "io.mord.proxy.io", attributes: .concurrent)
 
     public override func startProxy(
         options: [String: Any]? = nil,
-        completionHandler: @escaping (Error?) -> Void
+        completionHandler: @escaping @Sendable (Error?) -> Void
     ) {
         RuleStore.shared.startControlServerIfNeeded()
 
         let settings = NETransparentProxyNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
         let ipv4Rule = NENetworkRule(
-            remoteNetwork: NWHostEndpoint(hostname: "0.0.0.0", port: "0"),
+            remoteNetworkEndpoint: NWEndpoint.hostPort(host: .ipv4(.any), port: .any),
             remotePrefix: 0,
-            localNetwork: nil,
+            localNetworkEndpoint: nil,
             localPrefix: 0,
             protocol: .any,
             direction: .outbound
         )
         let ipv6Rule = NENetworkRule(
-            remoteNetwork: NWHostEndpoint(hostname: "::", port: "0"),
+            remoteNetworkEndpoint: NWEndpoint.hostPort(host: .ipv6(.any), port: .any),
             remotePrefix: 0,
-            localNetwork: nil,
+            localNetworkEndpoint: nil,
             localPrefix: 0,
             protocol: .any,
             direction: .outbound
@@ -76,12 +76,22 @@ public final class TransparentProxyProvider: NETransparentProxyProvider {
     }
 
     private func handleTcpFlow(_ flow: NEAppProxyTCPFlow, rule: BindingRule) {
-        guard let remote = flow.remoteEndpoint as? NWHostEndpoint,
-              let port = UInt16(remote.port) else {
+        guard case let .hostPort(host, nwPort) = flow.remoteFlowEndpoint else {
             flow.closeReadWithError(nil)
             flow.closeWriteWithError(nil)
             return
         }
+        let remoteHost: String
+        switch host {
+        case let .name(name, _): remoteHost = name
+        case let .ipv4(addr): remoteHost = "\(addr)"
+        case let .ipv6(addr): remoteHost = "\(addr)"
+        @unknown default:
+            flow.closeReadWithError(nil)
+            flow.closeWriteWithError(nil)
+            return
+        }
+        let port = nwPort.rawValue
 
         // Fail closed immediately if the bound interface is currently unavailable/down
         // so macOS can NEVER route the flow over another interface (e.g., en0 Wi-Fi).
@@ -108,12 +118,12 @@ public final class TransparentProxyProvider: NETransparentProxyProvider {
                 if let proxy = rule.proxy {
                     fd = try BoundSocketRelay.openViaProxy(
                         proxy: proxy,
-                        destHost: remote.hostname,
+                        destHost: remoteHost,
                         destPort: port
                     )
                 } else {
                     fd = try BoundSocketRelay.openBoundTcp(
-                        host: remote.hostname,
+                        host: remoteHost,
                         port: port,
                         interfaceName: rule.interface
                     )
@@ -127,7 +137,7 @@ public final class TransparentProxyProvider: NETransparentProxyProvider {
                     self?.pumpTcp(flow: flow, fd: fd)
                 }
             } catch {
-                self?.logger.error("TCP egress failed for \(remote.hostname, privacy: .public):\(port) — failing closed")
+                self?.logger.error("TCP egress failed for \(remoteHost, privacy: .public):\(port) — failing closed")
                 flow.closeReadWithError(error)
                 flow.closeWriteWithError(error)
             }
@@ -171,7 +181,7 @@ public final class TransparentProxyProvider: NETransparentProxyProvider {
                 }
                 let chunk = Data(buf[0..<n])
                 let sem = DispatchSemaphore(value: 0)
-                var writeFailed = false
+                nonisolated(unsafe) var writeFailed = false
                 flow.write(chunk) { err in
                     writeFailed = (err != nil)
                     sem.signal()

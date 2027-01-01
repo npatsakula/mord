@@ -155,9 +155,11 @@ public final class RuleStore: @unchecked Sendable {
             depth += 1
         }
 
-        var pathBuf = [CChar](repeating: 0, count: Int(PROC_PIDPATHINFO_MAXSIZE))
+        var pathBuf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         let pathLen = proc_pidpath(Int32(leafPid), &pathBuf, UInt32(pathBuf.count))
-        let execPath = pathLen > 0 ? String(cString: pathBuf) : nil
+        let execPath = pathLen > 0
+            ? String(decoding: pathBuf[0..<Int(pathLen)].map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            : nil
 
         return ProcessIdentity(lineage: lineage, pgid: pgid, executablePath: execPath)
     }
