@@ -1023,31 +1023,33 @@ fn collect_socket_inodes_for_pids(pids: &[u32]) -> HashSet<u32> {
     inodes
 }
 
+/// Query Linux `NETLINK_SOCK_DIAG` for active TCP sockets whose inode is in `inodes`.
 #[cfg(target_os = "linux")]
-fn sever_cgroup_sockets_netlink(pids: &[u32]) -> usize {
+fn dump_tcp_sockets_netlink(
+    inodes: &HashSet<u32>,
+    include_loopback: bool,
+) -> Vec<(u8, netlink_packet_sock_diag::inet::SocketId)> {
     use netlink_packet_core::{
-        NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST, NetlinkHeader, NetlinkMessage, NetlinkPayload,
+        NLM_F_DUMP, NLM_F_REQUEST, NetlinkBuffer, NetlinkHeader, NetlinkMessage, NetlinkPayload,
     };
     use netlink_packet_sock_diag::{
         SockDiagMessage,
-        constants::{AF_INET, AF_INET6, IPPROTO_TCP, SOCK_DESTROY},
+        constants::{AF_INET, AF_INET6, IPPROTO_TCP},
         inet::{ExtensionFlags, InetRequest, SocketId, StateFlags},
     };
     use netlink_sys::{Socket, SocketAddr as NetlinkAddr, protocols::NETLINK_SOCK_DIAG};
 
-    if pids.is_empty() {
-        return 0;
-    }
-    let inodes = collect_socket_inodes_for_pids(pids);
     if inodes.is_empty() {
-        return 0;
+        return Vec::new();
     }
 
     let Ok(mut sock) = Socket::new(NETLINK_SOCK_DIAG) else {
-        return 0;
+        tracing::warn!("failed to open NETLINK_SOCK_DIAG socket");
+        return Vec::new();
     };
     if sock.bind_auto().is_err() || sock.connect(&NetlinkAddr::new(0, 0)).is_err() {
-        return 0;
+        tracing::warn!("failed to bind/connect NETLINK_SOCK_DIAG socket");
+        return Vec::new();
     }
 
     let active_states = StateFlags::ESTABLISHED
@@ -1058,9 +1060,8 @@ fn sever_cgroup_sockets_netlink(pids: &[u32]) -> usize {
         | StateFlags::CLOSE_WAIT;
 
     let mut targets: Vec<(u8, SocketId)> = Vec::new();
-    let mut seq = 1u32;
 
-    for family in [AF_INET, AF_INET6] {
+    for (seq, family) in (1u32..).zip([AF_INET, AF_INET6]) {
         let req = InetRequest {
             family,
             protocol: IPPROTO_TCP,
@@ -1075,7 +1076,6 @@ fn sever_cgroup_sockets_netlink(pids: &[u32]) -> usize {
         let mut header = NetlinkHeader::default();
         header.flags = NLM_F_REQUEST | NLM_F_DUMP;
         header.sequence_number = seq;
-        seq += 1;
 
         let mut msg = NetlinkMessage::new(
             header,
@@ -1085,59 +1085,107 @@ fn sever_cgroup_sockets_netlink(pids: &[u32]) -> usize {
 
         let mut tx_buf = vec![0u8; msg.header.length as usize];
         msg.serialize(&mut tx_buf);
-        if sock.send(&tx_buf, 0).is_err() {
+        if let Err(err) = sock.send(&tx_buf, 0) {
+            tracing::warn!(family, %err, "NETLINK_SOCK_DIAG dump send failed");
             continue;
         }
 
-        let mut rx_buf = vec![0u8; 16384];
-        'recv_loop: while let Ok(size) = sock.recv(&mut rx_buf, 0) {
+        'recv_loop: while let Ok((rx_buf, _)) = sock.recv_from_full() {
+            let size = rx_buf.len();
             if size == 0 {
                 break;
             }
             let mut offset = 0;
-            while offset < size {
-                let Ok(packet) =
-                    NetlinkMessage::<SockDiagMessage>::deserialize(&rx_buf[offset..size])
-                else {
+            while offset + 16 <= size {
+                let slice = &rx_buf[offset..size];
+                let Ok(nl_buf) = NetlinkBuffer::new_checked(slice) else {
+                    tracing::warn!(offset, size, "NETLINK_SOCK_DIAG truncated header");
                     break 'recv_loop;
                 };
-                match packet.payload {
-                    NetlinkPayload::InnerMessage(SockDiagMessage::InetResponse(resp)) => {
-                        if inodes.contains(&resp.header.inode)
-                            && !resp.header.socket_id.source_address.is_loopback()
-                            && !resp.header.socket_id.destination_address.is_loopback()
-                        {
-                            targets.push((resp.header.family, resp.header.socket_id));
-                        }
-                    }
-                    NetlinkPayload::Done(_) | NetlinkPayload::Error(_) => break 'recv_loop,
-                    _ => {}
-                }
-                let pkt_len = packet.header.length as usize;
-                if pkt_len == 0 {
+                let pkt_len = nl_buf.length() as usize;
+                let step = (pkt_len + 3) & !3;
+                if step == 0 || offset + pkt_len > size {
                     break 'recv_loop;
                 }
-                offset += pkt_len;
+                match NetlinkMessage::<SockDiagMessage>::deserialize(&slice[..pkt_len]) {
+                    Ok(packet) => match packet.payload {
+                        NetlinkPayload::InnerMessage(SockDiagMessage::InetResponse(resp)) => {
+                            let is_lo = resp.header.socket_id.source_address.is_loopback()
+                                || resp.header.socket_id.destination_address.is_loopback();
+                            if inodes.contains(&resp.header.inode) && (include_loopback || !is_lo) {
+                                targets.push((resp.header.family, resp.header.socket_id));
+                            }
+                        }
+                        NetlinkPayload::Done(_) => break 'recv_loop,
+                        NetlinkPayload::Error(err) => {
+                            tracing::warn!(family, ?err, "NETLINK_SOCK_DIAG dump returned error");
+                            break 'recv_loop;
+                        }
+                        _ => {}
+                    },
+                    Err(err) => {
+                        tracing::warn!(family, %err, "NETLINK_SOCK_DIAG response deserialize failed");
+                    }
+                }
+                offset += step;
             }
         }
     }
 
+    targets
+}
+
+#[cfg(target_os = "linux")]
+fn sever_cgroup_sockets_netlink(pids: &[u32]) -> usize {
+    use netlink_packet_core::{
+        NLM_F_ACK, NLM_F_REQUEST, NetlinkHeader, NetlinkMessage, NetlinkPayload,
+    };
+    use netlink_packet_sock_diag::{
+        SockDiagMessage,
+        constants::{IPPROTO_TCP, SOCK_DESTROY},
+        inet::{ExtensionFlags, InetRequest, StateFlags},
+    };
+    use netlink_sys::{Socket, SocketAddr as NetlinkAddr, protocols::NETLINK_SOCK_DIAG};
+
+    if pids.is_empty() {
+        return 0;
+    }
+    let inodes = collect_socket_inodes_for_pids(pids);
+    if inodes.is_empty() {
+        tracing::debug!(?pids, "no socket inodes found in /proc/<pid>/fd");
+        return 0;
+    }
+
+    let targets = dump_tcp_sockets_netlink(&inodes, false);
+    if targets.is_empty() {
+        tracing::debug!(
+            ?pids,
+            inode_count = inodes.len(),
+            "no active non-loopback TCP sockets matched cgroup inodes"
+        );
+        return 0;
+    }
+
+    let Ok(mut sock) = Socket::new(NETLINK_SOCK_DIAG) else {
+        return 0;
+    };
+    if sock.bind_auto().is_err() || sock.connect(&NetlinkAddr::new(0, 0)).is_err() {
+        return 0;
+    }
+
     // Issue kernel `SOCK_DESTROY` netlink messages directly for every matched socket.
     let mut killed = 0usize;
-    let mut rx_buf = vec![0u8; 4096];
-    for (family, socket_id) in targets {
+    for (seq, (family, socket_id)) in (1u32..).zip(targets) {
         let req = InetRequest {
             family,
             protocol: IPPROTO_TCP,
             extensions: ExtensionFlags::empty(),
-            states: StateFlags::all(),
+            states: StateFlags::empty(),
             socket_id,
         };
         let mut header = NetlinkHeader::default();
-        header.message_type = SOCK_DESTROY;
         header.flags = NLM_F_REQUEST | NLM_F_ACK;
         header.sequence_number = seq;
-        seq += 1;
 
         let mut msg = NetlinkMessage::new(
             header,
@@ -1149,15 +1197,33 @@ fn sever_cgroup_sockets_netlink(pids: &[u32]) -> usize {
 
         let mut tx_buf = vec![0u8; msg.header.length as usize];
         msg.serialize(&mut tx_buf);
-        if sock.send(&tx_buf, 0).is_err() {
+        if let Err(err) = sock.send(&tx_buf, 0) {
+            tracing::warn!(%err, "SOCK_DESTROY send failed");
             continue;
         }
-        if let Ok(size) = sock.recv(&mut rx_buf, 0)
-            && size > 0
-            && let Ok(ack) = NetlinkMessage::<SockDiagMessage>::deserialize(&rx_buf[..size])
-            && matches!(ack.payload, NetlinkPayload::Error(ref e) if e.code.is_none())
-        {
-            killed += 1;
+        match sock.recv_from_full() {
+            Ok((rx_buf, _)) if !rx_buf.is_empty() => {
+                match NetlinkMessage::<SockDiagMessage>::deserialize(&rx_buf) {
+                    Ok(ack) => match ack.payload {
+                        NetlinkPayload::Error(ref e) if e.code.is_none() => {
+                            killed += 1;
+                        }
+                        NetlinkPayload::Error(ref e) => {
+                            tracing::warn!(code = ?e.code, "SOCK_DESTROY kernel NACK");
+                        }
+                        other => {
+                            tracing::warn!(?other, "unexpected SOCK_DESTROY response");
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to deserialize SOCK_DESTROY ACK");
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(%err, "SOCK_DESTROY recv failed");
+            }
         }
     }
 
@@ -1386,5 +1452,30 @@ mod tests {
         assert!(deletes.contains("delete rule inet mord filter_output handle 12"));
         assert!(deletes.contains("delete rule inet mord filter_output handle 14"));
         assert!(deletes.contains("delete rule inet mord filter_input handle 19"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_netlink_sock_diag_finds_own_tcp_socket() {
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).expect("connect loopback");
+        let _server = listener.accept().expect("accept loopback");
+
+        let pid = std::process::id();
+        let inodes = collect_socket_inodes_for_pids(&[pid]);
+        assert!(!inodes.is_empty(), "expected socket inodes for pid {pid}");
+
+        let found = dump_tcp_sockets_netlink(&inodes, true);
+        let local_port = client.local_addr().unwrap().port();
+        assert!(
+            found
+                .iter()
+                .any(|(_, sid)| sid.source_port == local_port && sid.destination_port == addr.port()),
+            "expected NETLINK_SOCK_DIAG dump to find client port {local_port} -> {}, found={found:?}",
+            addr.port()
+        );
     }
 }

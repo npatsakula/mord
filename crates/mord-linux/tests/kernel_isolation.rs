@@ -820,7 +820,7 @@ fn kernel_test_live_seal_sever_sockets_and_unseal() {
     let killed = sever_cgroup_sockets(&pids);
     assert!(
         killed >= 1,
-        "expected ss -K to sever at least 1 active socket, killed={killed}"
+        "expected NETLINK_SOCK_DIAG SOCK_DESTROY to sever at least 1 active socket, pids={pids:?}, killed={killed}"
     );
     assert!(
         wait_for_pid_exit(&scope, Duration::from_secs(5)),
