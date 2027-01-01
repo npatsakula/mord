@@ -191,7 +191,7 @@ pub fn VpnProviderIcon(provider: VpnProvider, #[props(default = 14)] size: u32) 
         VpnProvider::Ssh => rsx! {
             svg {
                 width: "{size}", height: "{size}", view_box: "0 0 24 24",
-                fill: "none", stroke: "currentColor", stroke_width: "2",
+                fill: "none", stroke: "currentColor", stroke_width: "1.8",
                 stroke_linecap: "round", stroke_linejoin: "round",
                 rect { x: "3", y: "4", width: "18", height: "16", rx: "3" }
                 path { d: "M7.5 9.5L10.5 12L7.5 14.5" }

@@ -926,6 +926,36 @@ html, body {{ width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden
             route_scope: RouteScope::Unknown,
         };
         let tun = sample_scoped_tunnel("Work Amnezia", true, "utun20");
+        let mut ssh_tun = mord_core::ManagedTunnel::from_ssh(
+            "Prod Bastion".into(),
+            mord_core::SshTunnelConfig {
+                host: "203.0.113.10".into(),
+                port: 2222,
+                username: "deploy".into(),
+                auth: mord_core::SshAuthMethod::Agent,
+                proxy_jump: Some("eu-jump".into()),
+                trust_on_first_use: true,
+                keepalive_secs: 15,
+            },
+        )
+        .unwrap();
+        ssh_tun.connected = true;
+        ssh_tun.active_proxy = Some(mord_core::ProxyConfig {
+            protocol: mord_core::ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 51842,
+            username: None,
+            password: None,
+            via_interface: None,
+        });
+        let ovpn_tun = mord_core::ManagedTunnel::from_conf_with_auth(
+            "Corp OpenVPN".into(),
+            "client\ndev tun\nproto udp\nremote vpn.corp.example 1194\n<ca>\nFAKE\n</ca>\n",
+            None,
+            None,
+        )
+        .unwrap();
+        let all_tunnels = vec![tun.clone(), ssh_tun, ovpn_tun];
         let corp_conn = ConfiguredConnection::new(
             "Corp WireGuard".into(),
             "utun5".into(),
@@ -935,7 +965,7 @@ html, body {{ width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden
         let live = vec![if_amnezia, if_corp, if_wifi, if_docker];
         let catalog = ConnectionCatalog::build(
             std::slice::from_ref(&corp_conn),
-            std::slice::from_ref(&tun),
+            &all_tunnels,
             &live,
         );
 
@@ -1069,7 +1099,7 @@ html, body {{ width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden
             },
         }];
 
-        (live, vec![tun], catalog, vec![app1, app2, app3], profiles, installed, vpns)
+        (live, all_tunnels, catalog, vec![app1, app2, app3], profiles, installed, vpns)
     }
 
     #[component]
@@ -1088,9 +1118,9 @@ html, body {{ width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden
             NavTab::Engine => t!("page-engine-title"),
         };
         let localized_sub = match tab {
-            NavTab::Apps => t!("apps-subtitle", running: 2usize, configured: 2usize),
+            NavTab::Apps => t!("apps-subtitle", running: 2usize, configured: 4usize),
             NavTab::Profiles => t!("profiles-subtitle", count: 2usize),
-            NavTab::Interfaces => t!("interfaces-subtitle", configured: 2usize, unconfigured: 2usize),
+            NavTab::Interfaces => t!("interfaces-subtitle", configured: 4usize, unconfigured: 2usize),
             NavTab::Engine => subtitle.to_string(),
         };
         let _ = title;
@@ -1101,7 +1131,7 @@ html, body {{ width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden
                     win_focused: true,
                     running_count: 2,
                     profiles_count: 2,
-                    configured_count: 2,
+                    configured_count: 4,
                     health: sample_health(false),
                     language: lang,
                     on_select_tab: |_| {},
@@ -1335,16 +1365,115 @@ html, body {{ width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden
         }
     }
 
+    fn sample_ssh_hosts() -> Vec<mord_core::SshConfigHost> {
+        vec![
+            mord_core::SshConfigHost {
+                alias: "prod-bastion".into(),
+                host_name: "203.0.113.10".into(),
+                port: 2222,
+                user: Some("deploy".into()),
+                identity_file: Some("~/.ssh/id_ed25519".into()),
+                proxy_jump: None,
+            },
+            mord_core::SshConfigHost {
+                alias: "hal2000".into(),
+                host_name: "10.17.0.4".into(),
+                port: 22,
+                user: Some("mrpink".into()),
+                identity_file: None,
+                proxy_jump: None,
+            },
+            mord_core::SshConfigHost {
+                alias: "gpu1".into(),
+                host_name: "gpu1.corp.example".into(),
+                port: 22,
+                user: Some("ops".into()),
+                identity_file: None,
+                proxy_jump: Some("prod-bastion".into()),
+            },
+        ]
+    }
+
+    fn page_import_vpn_modal() -> Element {
+        let (ifaces, tunnels, catalog, _, _, _, vpns) = review_fixture();
+        rsx! {
+            Shell { tab: NavTab::Interfaces, title: "Cell Keys & Interfaces", subtitle: "4 configured • 2 unconfigured",
+                InterfacesView {
+                    catalog,
+                    tunnels,
+                    vpns,
+                    interfaces: ifaces,
+                    query: String::new(),
+                    filter: "active".to_string(),
+                    on_query_change: |_| {},
+                    on_filter_change: |_| {},
+                    on_open_import: |_| {},
+                    on_open_configure: |_| {},
+                    on_cage_connection: |_| {},
+                    on_toggle_tunnel: |_| {},
+                    on_delete_tunnel: |_| {},
+                    on_delete_connection: |_| {},
+                    on_toggle_vpn: |_| {},
+                    on_add_scoped_route: |_| {},
+                }
+            }
+            ImportTunnelModal {
+                open: true,
+                ssh_hosts: sample_ssh_hosts(),
+                initial_mode: Some("vpn_file".to_string()),
+                on_close: |_| {},
+                on_import: |_| {},
+                on_import_ssh: |_| {},
+            }
+        }
+    }
+
+    fn page_import_ssh_modal() -> Element {
+        let (ifaces, tunnels, catalog, _, _, _, vpns) = review_fixture();
+        rsx! {
+            Shell { tab: NavTab::Interfaces, title: "Cell Keys & Interfaces", subtitle: "4 configured • 2 unconfigured",
+                InterfacesView {
+                    catalog,
+                    tunnels,
+                    vpns,
+                    interfaces: ifaces,
+                    query: String::new(),
+                    filter: "active".to_string(),
+                    on_query_change: |_| {},
+                    on_filter_change: |_| {},
+                    on_open_import: |_| {},
+                    on_open_configure: |_| {},
+                    on_cage_connection: |_| {},
+                    on_toggle_tunnel: |_| {},
+                    on_delete_tunnel: |_| {},
+                    on_delete_connection: |_| {},
+                    on_toggle_vpn: |_| {},
+                    on_add_scoped_route: |_| {},
+                }
+            }
+            ImportTunnelModal {
+                open: true,
+                ssh_hosts: sample_ssh_hosts(),
+                initial_mode: Some("ssh".to_string()),
+                on_close: |_| {},
+                on_import: |_| {},
+                on_import_ssh: |_| {},
+            }
+        }
+    }
+
     let pages: Vec<(&str, &str, AppLanguage, fn() -> Element)> = vec![
         ("01_apps.html", "Sky Cells (Apps)", AppLanguage::En, page_apps),
         ("02_drawer_inspect.html", "Config Drawer (Inspect + Split Routes)", AppLanguage::En, page_drawer_inspect),
         ("03_drawer_sealed_edit.html", "Config Drawer (Sealed + Live Hot-Swap Editor)", AppLanguage::En, page_drawer_sealed_live_edit),
         ("04_launcher.html", "Launcher Modal (Streamlined + Quick Docker)", AppLanguage::En, page_launcher),
         ("05_profiles.html", "Saved Warrants (Profiles)", AppLanguage::En, page_profiles),
-        ("06_interfaces.html", "Cell Keys & Interfaces", AppLanguage::En, page_interfaces),
+        ("06_interfaces.html", "Cell Keys & Interfaces (with SSH & OpenVPN)", AppLanguage::En, page_interfaces),
         ("07_engine.html", "Dungeon Log & Engine", AppLanguage::En, page_engine),
         ("08_apps_arabic_rtl.html", "Sky Cells — العربية (RTL)", AppLanguage::Ar, page_apps),
         ("09_apps_chinese.html", "Sky Cells — 简体中文", AppLanguage::Zh, page_apps),
+        ("10_import_vpn_modal.html", "Add Tunnel Modal — VPN File (.conf / .ovpn)", AppLanguage::En, page_import_vpn_modal),
+        ("11_import_ssh_modal.html", "Add Tunnel Modal — SSH Tunnel (russh)", AppLanguage::En, page_import_ssh_modal),
     ];
 
     let mut index_links = String::new();

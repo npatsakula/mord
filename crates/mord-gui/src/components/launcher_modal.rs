@@ -665,7 +665,7 @@ pub fn LauncherModal(
                                                                 Badge {
                                                                     class: "{prov.css_class()}",
                                                                     variant: BadgeVariant::Outline,
-                                                                    VpnProviderIcon { provider: prov, size: 11 }
+                                                                    VpnProviderIcon { provider: prov, size: 12 }
                                                                     "{prov.short_tag()}"
                                                                 }
                                                             } else {

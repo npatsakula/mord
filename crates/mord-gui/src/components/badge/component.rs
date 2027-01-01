@@ -1,5 +1,6 @@
 use dioxus::prelude::*;
 use dioxus_icons::lucide::BadgeCheck;
+use dioxus_primitives::{dioxus_attributes::attributes, merge_attributes};
 
 #[css_module("/src/components/badge/style.css")]
 struct Styles;
@@ -53,11 +54,15 @@ pub fn Badge(props: BadgeProps) -> Element {
 
 #[component]
 fn BadgeElement(props: BadgeProps) -> Element {
+    let base = attributes!(span {
+        class: Styles::dx_badge,
+        "data-style": props.variant.class(),
+    });
+    let merged = merge_attributes(vec![base, props.attributes]);
+
     rsx! {
         span {
-            class: Styles::dx_badge,
-            "data-style": props.variant.class(),
-            ..props.attributes,
+            ..merged,
             {props.children}
         }
     }

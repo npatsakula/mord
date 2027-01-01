@@ -107,11 +107,18 @@ impl<Lens> Store<ImportTunnelForm, Lens> {
 pub fn ImportTunnelModal(
     open: ReadSignal<bool>,
     #[props(default)] ssh_hosts: Vec<SshConfigHost>,
+    #[props(default)] initial_mode: Option<String>,
     on_close: EventHandler<()>,
     on_import: EventHandler<(String, String, Option<String>, Option<String>)>,
     on_import_ssh: EventHandler<(String, SshTunnelConfig)>,
 ) -> Element {
-    let mut form = use_store(ImportTunnelForm::default);
+    let mut form = use_store(move || {
+        let mut f = ImportTunnelForm::default();
+        if let Some(m) = initial_mode.clone() {
+            f.mode = m;
+        }
+        f
+    });
     let active_mode = form.mode()();
 
     let parsed_preview = {
@@ -163,33 +170,29 @@ pub fn ImportTunnelModal(
                         form.mode().set(next);
                         form.load_error().set(None);
                     },
-                    TabList { class: "mord-tab-list",
-                        TabTrigger { class: "mord-tab-trigger", value: "vpn_file".to_string(), index: 0usize,
+                    TabList { class: "mord-tab-list-full",
+                        TabTrigger { class: "mord-tab-trigger-primary", value: "vpn_file".to_string(), index: 0usize,
                             "VPN File (.conf / .ovpn)"
                         }
-                        TabTrigger { class: "mord-tab-trigger", value: "ssh".to_string(), index: 1usize,
+                        TabTrigger { class: "mord-tab-trigger-primary", value: "ssh".to_string(), index: 1usize,
                             Terminal { size: "13px" }
                             "SSH Tunnel (russh)"
                         }
                     }
                 }
 
-                div { class: "field",
-                    Label { html_for: "import-tun-name", "Tunnel Name" }
-                    Input {
-                        id: "import-tun-name",
-                        r#type: "text",
-                        placeholder: if active_mode == "ssh" {
-                            "e.g. Prod Bastion, EU Jump Box"
-                        } else {
-                            "e.g. Work Amnezia, Prod WireGuard, Corp OpenVPN"
-                        },
-                        value: "{form.tunnel_name()}",
-                        oninput: move |e: FormEvent| form.tunnel_name().set(e.value()),
-                    }
-                }
-
                 if active_mode == "vpn_file" {
+                    div { class: "field",
+                        Label { html_for: "import-tun-name", "Tunnel Name" }
+                        Input {
+                            id: "import-tun-name",
+                            r#type: "text",
+                            placeholder: "e.g. Work Amnezia, Prod WireGuard, Corp OpenVPN",
+                            value: "{form.tunnel_name()}",
+                            oninput: move |e: FormEvent| form.tunnel_name().set(e.value()),
+                        }
+                    }
+
                     div { class: "field",
                         Label { html_for: "import-tun-file", "Configuration File (.conf / .ovpn)" }
                         label {
@@ -245,8 +248,8 @@ pub fn ImportTunnelModal(
                         textarea {
                             id: "import-tun-conf",
                             class: "conf-textarea",
-                            rows: "8",
-                            placeholder: "[Interface]\nPrivateKey = ...\nAddress = 10.8.1.2/32\n...\n\n— or paste an OpenVPN .ovpn profile —\nclient\ndev tun\nproto udp\nremote vpn.corp.example 1194\n<ca>...</ca>",
+                            rows: "7",
+                            placeholder: "[Interface]\nPrivateKey = ...\nAddress = 10.8.1.2/32\n\n— or OpenVPN .ovpn —\nclient / remote vpn.corp.example 1194 / <ca>...</ca>",
                             value: "{form.conf_text()}",
                             oninput: move |e: FormEvent| {
                                 form.conf_text().set(e.value());
@@ -401,7 +404,10 @@ pub fn ImportTunnelModal(
                     // SSH Tunnel (pure-Rust russh) form
                     if !ssh_hosts.is_empty() {
                         div { class: "kv-section",
-                            div { class: "kv-section-title", "Quick Import from ~/.ssh/config" }
+                            div { style: "display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 8px; flex-wrap: wrap;",
+                                span { class: "kv-section-title", style: "margin: 0;", "Quick Import from ~/.ssh/config" }
+                                span { style: "font-size: 11px; color: var(--text-secondary);", "Click a host to auto-fill, or enter details below" }
+                            }
                             div { style: "display: flex; flex-wrap: wrap; gap: 6px;",
                                 for host in ssh_hosts.iter().take(12).cloned() {
                                     {
@@ -427,6 +433,17 @@ pub fn ImportTunnelModal(
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    div { class: "field", style: "margin: 0;",
+                        Label { html_for: "import-tun-name", "Tunnel Name" }
+                        Input {
+                            id: "import-tun-name",
+                            r#type: "text",
+                            placeholder: "e.g. Prod Bastion, EU Jump Box",
+                            value: "{form.tunnel_name()}",
+                            oninput: move |e: FormEvent| form.tunnel_name().set(e.value()),
                         }
                     }
 
@@ -456,7 +473,7 @@ pub fn ImportTunnelModal(
                         }
                     }
 
-                    div { style: "display: grid; grid-template-columns: 1fr 1fr; gap: 10px;",
+                    div { style: "display: grid; grid-template-columns: 1fr 2fr; gap: 10px;",
                         div { class: "field", style: "margin: 0;",
                             Label { html_for: "import-ssh-user", "Username" }
                             Input {
@@ -472,14 +489,14 @@ pub fn ImportTunnelModal(
                             Input {
                                 id: "import-ssh-jump",
                                 r#type: "text",
-                                placeholder: "user@jump.corp:22 or alias",
+                                placeholder: "user@jump.corp:22 or ~/.ssh/config alias",
                                 value: "{form.ssh_proxy_jump()}",
                                 oninput: move |e: FormEvent| form.ssh_proxy_jump().set(e.value()),
                             }
                         }
                     }
 
-                    div { class: "field",
+                    div { class: "field", style: "margin: 0;",
                         Label { html_for: "import-ssh-auth", "Authentication" }
                         Tabs {
                             value: form.ssh_auth_mode()(),
@@ -498,7 +515,11 @@ pub fn ImportTunnelModal(
                         }
                     }
 
-                    if form.ssh_auth_mode()() == "key_file" {
+                    if form.ssh_auth_mode()() == "agent" {
+                        div { style: "font-size: 11.5px; color: var(--text-secondary); margin-top: -4px;",
+                            "Uses your active ssh-agent ($SSH_AUTH_SOCK) or default keys (~/.ssh/id_ed25519, id_ecdsa, id_rsa) automatically."
+                        }
+                    } else if form.ssh_auth_mode()() == "key_file" {
                         div { style: "display: grid; grid-template-columns: 2fr 1fr; gap: 10px;",
                             div { class: "field", style: "margin: 0;",
                                 Label { html_for: "import-ssh-key", "Private Key Path" }
@@ -534,11 +555,11 @@ pub fn ImportTunnelModal(
                         }
                     }
 
-                    div { class: "kv-section",
+                    div { class: "kv-section", style: "padding: 10px 14px;",
                         div { style: "display: flex; align-items: center; justify-content: space-between; gap: 10px;",
                             div {
                                 div { style: "font-size: 12.5px; font-weight: 600;", "Trust On First Use (known_hosts)" }
-                                div { style: "font-size: 11.5px; color: var(--label-secondary);",
+                                div { style: "font-size: 11.5px; color: var(--text-secondary);",
                                     "Learns new server keys into ~/.ssh/known_hosts while always blocking changed keys (MITM protection)."
                                 }
                             }
@@ -547,7 +568,7 @@ pub fn ImportTunnelModal(
                                 on_checked_change: move |v| form.ssh_tofu().set(v),
                             }
                         }
-                        div { class: "kv-row", style: "margin-top: 8px;",
+                        div { class: "kv-row", style: "margin-top: 8px; padding-top: 8px; padding-bottom: 0; border-top: 0.5px solid var(--border-hairline);",
                             span { class: "kv-key", "Engine" }
                             Badge { class: "badge-vpn-ssh", variant: BadgeVariant::Outline,
                                 VpnProviderIcon { provider: VpnProvider::Ssh, size: 12 }

@@ -178,7 +178,13 @@ pub fn InterfacesView(
                                     }
                                     div { class: "vpn-card-top-right",
                                         Badge {
-                                            class: if is_tunnel { "badge-moon-door" } else { "{icon_cls}" },
+                                            class: if is_ssh_tunnel {
+                                                "badge-vpn-ssh"
+                                            } else if is_tunnel {
+                                                "badge-moon-door"
+                                            } else {
+                                                "{icon_cls}"
+                                            },
                                             variant: BadgeVariant::Outline,
                                             "{kind_badge_text}"
                                         }
