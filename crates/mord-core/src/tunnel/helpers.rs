@@ -103,6 +103,16 @@ fn is_executable_file(path: &Path) -> bool {
 
 fn bundled_helper_candidates(names: &[&str]) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    // AppImage runtime (`$APPDIR/usr/lib/mord/<name>` and `$APPDIR/usr/bin/<name>`)
+    if let Ok(appdir) = std::env::var("APPDIR")
+        && !appdir.trim().is_empty()
+    {
+        let base = PathBuf::from(appdir.trim());
+        for name in names {
+            out.push(base.join("usr/lib/mord").join(name));
+            out.push(base.join("usr/bin").join(name));
+        }
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
@@ -125,6 +135,14 @@ fn bundled_helper_candidates(names: &[&str]) -> Vec<PathBuf> {
 /// Locate Mord's companion `mord` CLI binary (used to execute privileged UAPI socket setup
 /// without requiring `python3` to be installed on the user's machine).
 pub fn detect_mord_cli_helper() -> Option<PathBuf> {
+    if let Ok(appdir) = std::env::var("APPDIR")
+        && !appdir.trim().is_empty()
+    {
+        let candidate = PathBuf::from(appdir.trim()).join("usr/bin/mord");
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if exe.file_name().and_then(|n| n.to_str()) == Some("mord") && is_executable_file(&exe) {
             return Some(exe);

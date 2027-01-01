@@ -1,0 +1,26 @@
+#!/bin/sh
+# Privileged Polkit helper executed via `pkexec` for Mord scoped VPN tunnel bring-up/teardown.
+# Restricts execution strictly to Mord's ephemeral `/tmp/mord-tun-*` control scripts.
+set -eu
+
+SCRIPT="${1:-}"
+if [ -z "$SCRIPT" ]; then
+  echo "usage: mord-tunnel-exec <mord-tun-script>" >&2
+  exit 2
+fi
+
+case "$SCRIPT" in
+  /tmp/mord-tun-[a-zA-Z0-9_-]*/up.sh|/tmp/mord-tun-[a-zA-Z0-9_-]*/down.sh)
+    ;;
+  *)
+    echo "mord-tunnel-exec: refusing non-mord script path: $SCRIPT" >&2
+    exit 3
+    ;;
+esac
+
+if [ ! -f "$SCRIPT" ] || [ -L "$SCRIPT" ]; then
+  echo "mord-tunnel-exec: script must be a regular file: $SCRIPT" >&2
+  exit 4
+fi
+
+exec /bin/sh "$SCRIPT"

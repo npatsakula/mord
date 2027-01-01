@@ -176,7 +176,7 @@ jobs:
             dist/amneziawg-go-darwin-*
 
   package-linux:
-    name: Linux Tarball (${{ matrix.arch }})
+    name: Linux Packages (.tar.gz, .deb, .AppImage — ${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -184,12 +184,14 @@ jobs:
         include:
           - os: ubuntu-24.04
             arch: x86_64
+            asset_arch: x86_64
           - os: ubuntu-24.04-arm
             arch: aarch64
+            asset_arch: arm64
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Linux desktop dependencies
+      - name: Install Linux desktop & packaging dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -199,7 +201,10 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             libxdo-dev \
-            libudev-dev
+            libudev-dev \
+            dpkg-dev \
+            file \
+            squashfs-tools
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-go@v5
@@ -219,15 +224,22 @@ jobs:
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Build static amneziawg-go helper (linux ${{ matrix.arch }})
-        run: |
-          ./scripts/build-amneziawg-go.sh linux "${{ matrix.arch }}" "dist/amneziawg-go-linux-${{ matrix.arch }}"
+      - name: Build release Rust binaries (mord-gui, mord, mordd)
+        run: cargo build --release -p mord-gui -p mord-cli -p mord-daemon
 
-      - name: Build Linux GNOME/KDE release archive
+      - name: Build static amneziawg-go helper (linux ${{ matrix.asset_arch }})
+        run: |
+          ./scripts/build-amneziawg-go.sh linux "${{ matrix.asset_arch }}" "dist/amneziawg-go-linux-${{ matrix.asset_arch }}"
+
+      - name: Build Linux .tar.gz, .deb, and .AppImage packages
         env:
           MORD_VERSION: ${{ steps.ver.outputs.version }}
-          MORD_BUNDLED_AMNEZIAWG_GO: ${{ github.workspace }}/dist/amneziawg-go-linux-${{ matrix.arch }}
-        run: ./scripts/package-linux.sh
+          MORD_SKIP_BUILD: "1"
+          MORD_BUNDLED_AMNEZIAWG_GO: ${{ github.workspace }}/dist/amneziawg-go-linux-${{ matrix.asset_arch }}
+        run: |
+          ./scripts/package-linux.sh
+          ./scripts/package-deb.sh
+          ./scripts/package-appimage.sh
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v7
@@ -236,6 +248,10 @@ jobs:
           path: |
             dist/mord-*-linux-*.tar.gz
             dist/mord-*-linux-*.tar.gz.sha256
+            dist/mord_*.deb
+            dist/mord_*.deb.sha256
+            dist/Mord-*.AppImage
+            dist/Mord-*.AppImage.sha256
             dist/amneziawg-go-linux-*
 
   publish-release:

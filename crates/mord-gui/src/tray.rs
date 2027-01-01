@@ -6,24 +6,31 @@ pub const MENU_LAUNCH_APP: &str = "mord_launch_app";
 pub const MENU_QUIT: &str = "mord_quit";
 
 /// Initialize the native macOS menu bar / Linux StatusNotifierItem system tray icon.
+/// Wrapped safely on Linux so headless or tray-less GNOME sessions never panic.
 pub fn setup_tray() {
-    let menu = Menu::new();
-    let header = MenuItem::with_id("mord_header", "Mord — Gaoler of the Sky Cells", false, None);
-    let toggle = MenuItem::with_id(MENU_SHOW_HIDE, "Show / Hide Mord", true, None);
-    let launch = MenuItem::with_id(MENU_LAUNCH_APP, "Cage New App…", true, None);
-    let quit = MenuItem::with_id(MENU_QUIT, "Quit Mord", true, None);
+    let init = || {
+        let menu = Menu::new();
+        let header = MenuItem::with_id("mord_header", "Mord — Gaoler of the Sky Cells", false, None);
+        let toggle = MenuItem::with_id(MENU_SHOW_HIDE, "Show / Hide Mord", true, None);
+        let launch = MenuItem::with_id(MENU_LAUNCH_APP, "Cage New App…", true, None);
+        let quit = MenuItem::with_id(MENU_QUIT, "Quit Mord", true, None);
 
-    let _ = menu.append_items(&[
-        &header,
-        &PredefinedMenuItem::separator(),
-        &toggle,
-        &launch,
-        &PredefinedMenuItem::separator(),
-        &quit,
-    ]);
+        let _ = menu.append_items(&[
+            &header,
+            &PredefinedMenuItem::separator(),
+            &toggle,
+            &launch,
+            &PredefinedMenuItem::separator(),
+            &quit,
+        ]);
 
-    let icon = build_eyrie_crest_tray_icon().ok();
-    let _tray = init_tray_icon(menu, icon);
+        let icon = build_eyrie_crest_tray_icon().ok();
+        let _tray = init_tray_icon(menu, icon);
+    };
+
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(init)).is_err() {
+        tracing::warn!("system tray host unavailable (AppIndicator/StatusNotifierItem); continuing without tray icon");
+    }
 }
 
 /// Build a native window icon (used on Linux GNOME/KDE taskbars & docks).

@@ -1,0 +1,13 @@
+[Unit]
+Description=Mord Privileged Networking Daemon IPC Socket
+Documentation=https://github.com/npatsakula/mord
+PartOf=mordd.service
+
+[Socket]
+ListenStream=/run/mord/mordd.sock
+DirectoryMode=0755
+SocketMode=0666
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target

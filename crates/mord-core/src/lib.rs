@@ -15,7 +15,7 @@ pub use config::{ConfigStore, StorageFormat, StorageRoot, StoredRecord};
 pub use connection::{
     ConfiguredConnection, ConnectionCatalog, ConnectionSource, ResolvedConnection,
 };
-pub use ipc::{IpcRequest, IpcResponse, default_socket_path};
+pub use ipc::{DesktopSessionContext, IpcRequest, IpcResponse, default_socket_path};
 pub use logging::{LOG_SUBSYSTEM, SystemLogInfo, init_logging, system_log_info};
 pub use model::*;
 pub use network::discover_interfaces;

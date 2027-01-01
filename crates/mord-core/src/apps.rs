@@ -114,6 +114,7 @@ fn discover_linux_desktop_apps() -> Vec<InstalledApp> {
         PathBuf::from("/usr/share/applications"),
         PathBuf::from("/usr/local/share/applications"),
         PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+        PathBuf::from("/var/lib/snapd/desktop/applications"),
     ];
     if let Ok(home) = std::env::var("HOME") {
         let h = PathBuf::from(home);
@@ -202,8 +203,8 @@ pub fn parse_desktop_entry(path: &Path, content: &str) -> Option<InstalledApp> {
 
     let name = name?;
     let exec_raw = exec?;
-    let cleaned_exec = strip_desktop_field_codes(&exec_raw);
-    let executable = PathBuf::from(cleaned_exec.split_whitespace().next()?);
+    let (program, _args) = parse_desktop_exec_line(&exec_raw)?;
+    let executable = PathBuf::from(program);
     let identifier = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -219,17 +220,106 @@ pub fn parse_desktop_entry(path: &Path, content: &str) -> Option<InstalledApp> {
     })
 }
 
-/// Remove XDG Desktop Entry Spec `%` field codes (`%u`, `%U`, `%f`, `%F`, etc.).
-pub fn strip_desktop_field_codes(exec: &str) -> String {
-    exec.split_whitespace()
+/// Parse an XDG `.desktop` file's `Exec=` line into `(program, args)`, handling quoted paths,
+/// XDG `%` field codes, and Flatpak `@@u`/`@@` file-forwarding markers.
+pub fn parse_desktop_exec_from_file(desktop_path: &Path) -> Option<(String, Vec<String>)> {
+    let content = std::fs::read_to_string(desktop_path).ok()?;
+    let mut in_desktop_entry = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim() == "Exec"
+        {
+            return parse_desktop_exec_line(v.trim());
+        }
+    }
+    None
+}
+
+/// Split an XDG `Exec=` string into `(program, args)`, stripping `%` field codes and Flatpak `@@` markers.
+pub fn parse_desktop_exec_line(exec: &str) -> Option<(String, Vec<String>)> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes: Option<char> = None;
+    let mut chars = exec.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match in_quotes {
+            Some(q) if c == q => {
+                in_quotes = None;
+            }
+            Some(_) if c == '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            Some(_) => current.push(c),
+            None if c == '"' || c == '\'' => {
+                in_quotes = Some(c);
+            }
+            None if c == '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            None if c.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+
+    let cleaned: Vec<String> = tokens
+        .into_iter()
         .filter(|tok| {
             !matches!(
-                *tok,
-                "%f" | "%F" | "%u" | "%U" | "%d" | "%D" | "%n" | "%N" | "%i" | "%c" | "%k" | "%v" | "%m"
+                tok.as_str(),
+                "%f" | "%F"
+                    | "%u"
+                    | "%U"
+                    | "%d"
+                    | "%D"
+                    | "%n"
+                    | "%N"
+                    | "%i"
+                    | "%c"
+                    | "%k"
+                    | "%v"
+                    | "%m"
+                    | "@@u"
+                    | "@@"
             )
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+
+    let mut iter = cleaned.into_iter();
+    let program = iter.next()?;
+    let args: Vec<String> = iter.collect();
+    Some((program, args))
+}
+
+/// Remove XDG Desktop Entry Spec `%` field codes (`%u`, `%U`, `%f`, `%F`, etc.).
+pub fn strip_desktop_field_codes(exec: &str) -> String {
+    match parse_desktop_exec_line(exec) {
+        Some((prog, args)) if args.is_empty() => prog,
+        Some((prog, args)) => format!("{prog} {}", args.join(" ")),
+        None => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -259,5 +349,22 @@ NoDisplay=false
     fn test_skips_nodisplay() {
         let content = "[Desktop Entry]\nType=Application\nName=Hidden\nExec=/bin/true\nNoDisplay=true\n";
         assert!(parse_desktop_entry(Path::new("/tmp/h.desktop"), content).is_none());
+    }
+
+    #[test]
+    fn test_parse_flatpak_and_quoted_desktop_exec() {
+        let (prog, args) = parse_desktop_exec_line(
+            "/usr/bin/flatpak run --branch=stable --arch=x86_64 org.mozilla.firefox @@u %u @@",
+        )
+        .unwrap();
+        assert_eq!(prog, "/usr/bin/flatpak");
+        assert_eq!(
+            args,
+            vec!["run", "--branch=stable", "--arch=x86_64", "org.mozilla.firefox"]
+        );
+
+        let (qprog, qargs) = parse_desktop_exec_line("\"/opt/My App/my-app\" --ozone-platform=wayland %U").unwrap();
+        assert_eq!(qprog, "/opt/My App/my-app");
+        assert_eq!(qargs, vec!["--ozone-platform=wayland"]);
     }
 }

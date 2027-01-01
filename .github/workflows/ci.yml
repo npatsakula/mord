@@ -25,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Linux desktop dependencies
+      - name: Install Linux desktop & packaging validation tools
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
@@ -36,7 +36,10 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             libxdo-dev \
-            libudev-dev
+            libudev-dev \
+            desktop-file-utils \
+            libxml2-utils \
+            dpkg-dev
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -49,6 +52,17 @@ jobs:
 
       - name: Workspace Tests (core, UI, hostile escape suite)
         run: cargo test --workspace
+
+      - name: Validate Linux desktop, Polkit, and .deb packaging
+        if: runner.os == 'Linux'
+        run: |
+          desktop-file-validate packaging/linux/io.mord.jailer.desktop
+          xmllint --noout packaging/linux/io.mord.jailer.policy
+          cargo build -p mord-gui -p mord-cli -p mord-daemon
+          MORD_SKIP_BUILD=1 MORD_BIN_DIR="$PWD/target/debug" ./scripts/package-deb.sh
+          dpkg-deb --info dist/mord_*.deb
+          dpkg-deb --contents dist/mord_*.deb
+          rm -rf dist
 
       - name: Compile-check macOS System Extension (XcodeGen + xcodebuild)
         if: runner.os == 'macOS'
@@ -65,3 +79,28 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             build
+
+  # Real privileged Linux kernel isolation tests: cgroup v2 + nftables + veth netns +
+  # Docker/LAN split-routing + hardcoded DNS interception + Sky Cell seal/socket severing + mordd IPC.
+  linux-kernel-tests:
+    name: Linux Kernel Isolation Suite (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install nftables and iproute2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables iproute2
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build mordd and kernel isolation test binary
+        run: |
+          cargo build -p mord-daemon
+          cargo test -p mord-linux --test kernel_isolation --no-run
+
+      - name: Run privileged Linux kernel isolation suite
+        run: |
+          sudo -E env "PATH=$PATH" cargo test -p mord-linux --test kernel_isolation -- --ignored --test-threads=1 --nocapture

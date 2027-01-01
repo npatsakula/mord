@@ -8,10 +8,12 @@ Exec=/usr/local/bin/mord-gui
 TryExec=/usr/local/bin/mord-gui
 Icon=io.mord.jailer
 Terminal=false
-Categories=Network;Utility;Security;System;
-Keywords=vpn;wireguard;amnezia;proxy;network;interface;dns;jail;
+Categories=Network;Security;
+Keywords=vpn;wireguard;amnezia;proxy;network;interface;dns;jail;split-tunnel;
 StartupNotify=true
 StartupWMClass=mord-gui
+DBusActivatable=false
+X-GNOME-UsesNotifications=true
 Actions=Tray;
 
 [Desktop Action Tray]

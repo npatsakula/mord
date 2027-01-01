@@ -488,10 +488,14 @@ impl MordController {
             .and_then(|name| interfaces.iter().find(|i| i.name == name));
         let resolved_dns = resolve_effective_dns(&spec.dns, target_iface);
 
+        // Enrich split-routing rules with live interface & DNS metadata before IPC or bridge start.
+        spec.routes = enrich_route_rules(&spec.routes, &catalog, &interfaces);
+
         // On Linux, delegate to privileged `mordd` if available.
         #[cfg(target_os = "linux")]
         if let Ok(IpcResponse::Launched { app }) = send_unix_ipc(&IpcRequest::LaunchApp {
-            spec: spec.clone(),
+            spec: Box::new(spec.clone()),
+            session: Some(Box::new(mord_core::DesktopSessionContext::capture_current())),
         }) {
             let app = *app;
             self.log_info(
@@ -621,9 +625,17 @@ impl MordController {
         Ok(managed)
     }
 
-    /// Returns true if the given app currently has a live hot-swappable `InterfaceBridgeProxy`.
+    /// Returns true if the given app supports live hot-swapping & Sky Cell sealing
+    /// (via local `InterfaceBridgeProxy` OR privileged Linux `mordd`).
     pub fn has_live_bridge(&self, id: Uuid) -> bool {
-        self.bridges.contains_key(&id)
+        #[cfg(target_os = "linux")]
+        {
+            self.bridges.contains_key(&id) || Self::probe_engine_health().connected
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.bridges.contains_key(&id)
+        }
     }
 
     /// Auto-detect local Docker / container bridge subnets on the host.
@@ -636,6 +648,35 @@ impl MordController {
     /// Sealing immediately severs active keep-alive TCP streams and blocks all new egress until
     /// unsealed (ideal while switching VPNs or tuning split routes without risking any leak).
     pub fn set_app_sealed(&mut self, id: Uuid, sealed: bool) -> Result<ManagedApp> {
+        #[cfg(target_os = "linux")]
+        if !self.bridges.contains_key(&id)
+            && let Ok(IpcResponse::AppUpdated { app }) = send_unix_ipc(&IpcRequest::SealApp {
+                id,
+                sealed,
+                sever_active: true,
+            })
+        {
+            let app = *app;
+            if sealed {
+                self.log_warn(
+                    "seal",
+                    format!(
+                        "Sealed Sky Cell for `{}` via mordd — nftables drop active & sockets severed",
+                        app.spec.display_name
+                    ),
+                );
+            } else {
+                self.log_info(
+                    "seal",
+                    format!(
+                        "Unsealed Sky Cell for `{}` via mordd — traffic resumed",
+                        app.spec.display_name
+                    ),
+                );
+            }
+            return Ok(app);
+        }
+
         let port = {
             let bridge = self
                 .bridges
@@ -719,6 +760,28 @@ impl MordController {
             .interface_name()
             .and_then(|name| interfaces.iter().find(|i| i.name == name));
         let resolved_dns = resolve_effective_dns(&new_spec.dns, target_iface);
+        new_spec.routes = enrich_route_rules(&new_spec.routes, &catalog, &interfaces);
+
+        #[cfg(target_os = "linux")]
+        if !self.bridges.contains_key(&id)
+            && let Ok(IpcResponse::AppUpdated { app }) =
+                send_unix_ipc(&IpcRequest::ReconfigureApp {
+                    id,
+                    spec: Box::new(new_spec.clone()),
+                    sever_active,
+                    unseal,
+                })
+        {
+            let app = *app;
+            self.log_info(
+                "reconfig",
+                format!(
+                    "Hot-swapped `{}` live via mordd → {egress_display}",
+                    app.spec.display_name
+                ),
+            );
+            return Ok(app);
+        }
 
         let current_sealed = self
             .apps

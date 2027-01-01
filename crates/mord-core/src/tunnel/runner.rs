@@ -96,9 +96,19 @@ pub fn add_scoped_default_route(iface: &str) -> Result<String> {
 
     #[cfg(target_os = "linux")]
     {
+        use std::os::unix::fs::PermissionsExt;
+
         let table = 52000 + (iface.bytes().fold(0u32, |a, b| a.wrapping_add(b as u32)) % 900);
-        let cmd = format!("ip route replace default dev {iface} table {table}");
-        run_linux_admin_shell(&cmd)?;
+        let run_dir = PathBuf::from(format!("/tmp/mord-tun-route-{iface}"));
+        std::fs::create_dir_all(&run_dir)?;
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700))?;
+        let script_path = run_dir.join("up.sh");
+        let script = format!("#!/bin/sh\nset -eu\nip route replace default dev {iface} table {table}\n");
+        std::fs::write(&script_path, script)?;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))?;
+        let res = run_linux_admin_script(&script_path);
+        let _ = std::fs::remove_dir_all(&run_dir);
+        res?;
         Ok(format!("Added Linux routing table {table} default via {iface}"))
     }
 
@@ -362,7 +372,7 @@ echo "$DAEMON_PID"
     std::fs::write(&script_path, script)?;
     std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))?;
 
-    let out = run_linux_admin_shell(&format!("/bin/sh '{}'", script_path.to_string_lossy()))?;
+    let out = run_linux_admin_script(&script_path)?;
     let pid = out
         .lines()
         .last()
@@ -373,24 +383,57 @@ echo "$DAEMON_PID"
 
 #[cfg(target_os = "linux")]
 fn stop_scoped_tunnel_linux(iface: &str, pid: Option<u32>, id: Uuid) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
     let short_id = &id.simple().to_string()[..6];
+    let run_dir = PathBuf::from(format!("/tmp/mord-tun-{short_id}"));
+    std::fs::create_dir_all(&run_dir)?;
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700))?;
+
+    let down_path = run_dir.join("down.sh");
     let kill_part = pid
         .filter(|&p| p > 1)
-        .map(|p| format!("kill {p} 2>/dev/null || true; "))
+        .map(|p| format!("kill {p} 2>/dev/null || true\n"))
         .unwrap_or_default();
-    let cmd = format!(
-        "ip link delete dev {iface} 2>/dev/null || true; {kill_part} rm -rf /tmp/mord-tun-{short_id}"
+    let script = format!(
+        "#!/bin/sh\nset -u\nip link delete dev {iface} 2>/dev/null || true\n{kill_part}rm -f /var/run/amneziawg/{iface}.sock /var/run/wireguard/{iface}.sock\nrm -rf /tmp/mord-tun-{short_id}\n"
     );
-    run_linux_admin_shell(&cmd)?;
+    std::fs::write(&down_path, script)?;
+    std::fs::set_permissions(&down_path, std::fs::Permissions::from_mode(0o700))?;
+
+    run_linux_admin_script(&down_path)?;
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn run_linux_admin_shell(shell_cmd: &str) -> Result<String> {
-    let out = Command::new("pkexec")
-        .args(["/bin/sh", "-c", shell_cmd])
-        .output()
-        .context("failed to execute `pkexec`")?;
+fn detect_linux_polkit_helper() -> Option<PathBuf> {
+    for candidate in [
+        "/usr/lib/mord/mord-tunnel-exec",
+        "/usr/local/lib/mord/mord-tunnel-exec",
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux_admin_script(script_path: &Path) -> Result<String> {
+    let script_s = script_path.to_string_lossy().into_owned();
+    let out = if let Some(helper) = detect_linux_polkit_helper() {
+        Command::new("pkexec")
+            .arg(&helper)
+            .arg(&script_s)
+            .output()
+            .context("failed to execute `pkexec` with Polkit helper")?
+    } else {
+        Command::new("pkexec")
+            .args(["/bin/sh", &script_s])
+            .output()
+            .context("failed to execute `pkexec`")?
+    };
     if !out.status.success() {
         bail!(
             "pkexec failed: {}",
