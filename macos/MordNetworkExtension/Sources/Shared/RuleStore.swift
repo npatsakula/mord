@@ -192,9 +192,10 @@ public final class RuleStore: @unchecked Sendable {
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
+        let maxSunPath = MemoryLayout.size(ofValue: addr.sun_path)
         withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
             let raw = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: CChar.self)
-            _ = socketPath.withCString { strncpy(raw, $0, MemoryLayout.size(ofValue: addr.sun_path) - 1) }
+            _ = socketPath.withCString { strncpy(raw, $0, maxSunPath - 1) }
         }
 
         let bindResult = withUnsafePointer(to: &addr) { ptr in
