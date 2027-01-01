@@ -331,20 +331,20 @@ add chain inet {NFT_TABLE} postrouting {{ type nat hook postrouting priority src
 
             // Mark all non-loopback traffic from this cgroup v2 scope (defeats explicit bind(default_nic_ip)).
             script.push_str(&format!(
-                "add rule inet {NFT_TABLE} output socket cgroupv2 level 2 \"{cg}\" oifname != \"lo\" meta mark set {mark_hex} comment \"{comment}\"\n"
+                "add rule inet {NFT_TABLE} output socket cgroupv2 level 2 \"{cg}\" oifname != \"lo\" counter meta mark set {mark_hex} comment \"{comment}\"\n"
             ));
 
             // Strict interface egress whitelist: unconditionally drop any packet attempting to
             // exit via ANY interface other than `lo` or `<iface_name>` (e.g., if VPN drops or app uses SO_BINDTODEVICE).
             if self.kill_switch {
                 script.push_str(&format!(
-                    "add rule inet {NFT_TABLE} filter_output socket cgroupv2 level 2 \"{cg}\" oifname != \"lo\" oifname != \"{iface_name}\" drop comment \"{comment}\"\n"
+                    "add rule inet {NFT_TABLE} filter_output socket cgroupv2 level 2 \"{cg}\" oifname != \"lo\" oifname != \"{iface_name}\" counter drop comment \"{comment}\"\n"
                 ));
             }
 
             // Rewrite source IP to match the bound VPN / physical interface.
             script.push_str(&format!(
-                "add rule inet {NFT_TABLE} postrouting meta mark {mark_hex} oifname \"{iface_name}\" masquerade comment \"{comment}\"\n"
+                "add rule inet {NFT_TABLE} postrouting meta mark {mark_hex} oifname \"{iface_name}\" counter masquerade comment \"{comment}\"\n"
             ));
 
             // IPv6 leak guard: if kill-switch is ON and the VPN interface has no global IPv6,
@@ -897,7 +897,7 @@ mod tests {
         let nft = plan.render_apply_nft_script();
         assert!(nft.contains("socket cgroupv2 level 2 \"mord.slice/mord-000000000000.scope\""));
         assert!(nft.contains("meta mark set 0x4d000007"));
-        assert!(nft.contains("oifname \"wg0\" masquerade"));
+        assert!(nft.contains("oifname \"wg0\" counter masquerade"));
         assert!(nft.contains("udp dport 53 dnat ip to 10.8.7.2:53530"));
         assert!(nft.contains("iifname != \"lo\" udp dport 53530 drop"));
         assert!(nft.contains("meta nfproto ipv6 ip6 daddr != ::1 drop"));
@@ -956,7 +956,7 @@ mod tests {
 
         // Direct Docker bypass must appear BEFORE default VPN fwmark & strict drop
         let docker_pos = nft.find("ip daddr 172.17.0.0/16 accept").unwrap();
-        let default_mark_pos = nft.find("oifname != \"lo\" meta mark set 0x4d000007").unwrap();
+        let default_mark_pos = nft.find("oifname != \"lo\" counter meta mark set 0x4d000007").unwrap();
         assert!(docker_pos < default_mark_pos);
 
         // Secondary VPN rule + masquerade + ip commands
@@ -1004,7 +1004,7 @@ mod tests {
         let iface = sample_vpn_iface("wg0", 7);
         let active_plan = RoutingPlan::build_for_interface(app_id, &scope, &iface, true, None);
         let active_nft = active_plan.render_apply_nft_script();
-        assert!(active_nft.contains("oifname != \"lo\" oifname != \"wg0\" drop"));
+        assert!(active_nft.contains("oifname != \"lo\" oifname != \"wg0\" counter drop"));
 
         let closed = RoutingPlan::build_closed_cage(app_id, &scope);
         let closed_nft = closed.render_apply_nft_script();

@@ -451,6 +451,24 @@ fn build_probe_spec(action: &str, arg1: &str, arg2: &str, iface: &str) -> Launch
     }
 }
 
+fn dump_kernel_diag(table: u32) {
+    eprintln!("=== KERNEL DIAGNOSTICS (table {table}) ===");
+    for (bin, args) in [
+        ("nft", vec!["list", "table", "inet", "mord"]),
+        ("ip", vec!["rule", "show"]),
+        ("ip", vec!["route", "show", "table", &table.to_string()]),
+        ("ip", vec!["route", "show", "table", "main"]),
+        ("ip", vec!["-s", "link", "show", VETH_VPN_HOST]),
+        ("sysctl", vec!["net.ipv4.conf.all.rp_filter", "net.ipv4.conf.mordveth0.rp_filter"]),
+        ("ip", vec!["netns", "exec", NS_VPN, "ip", "addr", "show"]),
+        ("ip", vec!["netns", "exec", NS_VPN, "ss", "-tulnp"]),
+    ] {
+        if let Ok(out) = Command::new(bin).args(&args).output() {
+            eprintln!("--- {bin} {} ---\n{}", args.join(" "), String::from_utf8_lossy(&out.stdout));
+        }
+    }
+}
+
 fn wait_for_pid_exit(scope: &CgroupScope, timeout: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
@@ -489,7 +507,13 @@ fn kernel_test_interface_binding_child_inheritance_and_traffic_counters() {
     let _pid = spawn_in_cgroup_with_session(&spec, &scope, None, &[], None, None)
         .expect("spawn caged probe");
     assert!(wait_for_pid_exit(&scope, Duration::from_secs(6)));
-    let observed = std::fs::read_to_string(&out_file).expect("read probe output");
+    let observed = match std::fs::read_to_string(&out_file) {
+        Ok(s) => s,
+        Err(e) => {
+            dump_kernel_diag(plan.route_table);
+            panic!("read probe output: {e}");
+        }
+    };
     let _ = std::fs::remove_file(&out_file);
     assert_eq!(observed.trim(), format!("PEER={VPN_HOST_IP}"));
 
@@ -695,7 +719,13 @@ fn kernel_test_closed_cage_hardcoded_dns_and_private_resolv_conf() {
     )
     .unwrap();
     assert!(wait_for_pid_exit(&dns_scope, Duration::from_secs(6)));
-    let dns_reply = std::fs::read_to_string(&dns_out).expect("DNS interception output");
+    let dns_reply = match std::fs::read_to_string(&dns_out) {
+        Ok(s) => s,
+        Err(e) => {
+            dump_kernel_diag(dns_plan.route_table);
+            panic!("DNS interception output: {e}");
+        }
+    };
     let _ = std::fs::remove_file(&dns_out);
     assert_eq!(dns_reply, "MORD-VPN-DNS-OK");
 
