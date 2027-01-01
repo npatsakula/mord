@@ -778,7 +778,11 @@ fn kernel_test_closed_cage_hardcoded_dns_and_private_resolv_conf() {
 fn kernel_test_live_seal_sever_sockets_and_unseal() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut topo = TestTopology::setup();
-    topo.spawn_netns_probe(NS_VPN, "tcp_hold_server", &format!("{VPN_PEER_IP}:18090"));
+    topo.spawn_netns_probe(
+        NS_VPN,
+        "tcp_hold_server",
+        &format!("{VPN_REMOTE_TARGET}:18090"),
+    );
     topo.spawn_netns_probe(NS_VPN, "tcp_echo_peer", &format!("{VPN_REMOTE_TARGET}:18080"));
 
     let vpn_iface = topo.vpn_interface();
