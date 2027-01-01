@@ -1,25 +1,69 @@
 //! Dual-protocol local HTTP (`CONNECT` + forward) + SOCKS5 bridge pinned to a specific
-//! host network interface using `IP_BOUND_IF` / `SO_BINDTODEVICE`, parsed with `httparse` + `url`.
+//! host network interface or upstream proxy, with:
+//! - Ordered per-app split-routing rules (local Docker subnets, corporate VPNs, domains, blocks)
+//! - Live hot-swap reconfiguration (`update_policy`) with zero app restart
+//! - Interactive kill-switch seal (`set_sealed`) that immediately severs active TCP streams
+//!   and drops all new traffic until unsealed.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
-use crate::model::AppTrafficStats;
+use crate::model::{AppTrafficStats, EgressTarget};
+use crate::routing::{RouteAction, RouteMatcher, RouteRule};
 use crate::vpn::{VpnProvider, discover_wg_socket_interfaces};
 
+use super::client::connect_via_proxy;
 use super::dns::{resolve_host_via_interface_dns, resolve_host_via_interface_doh};
 use super::{bind_socket_to_interface, interface_is_ready};
 
 type DnsCache = Arc<Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>>;
+
+/// Live hot-swappable routing & security policy enforced by an [`InterfaceBridgeProxy`].
+#[derive(Debug, Clone)]
+pub struct LiveBridgePolicy {
+    pub default_egress: EgressTarget,
+    pub vpn_provider: Option<VpnProvider>,
+    pub dns_servers: Vec<IpAddr>,
+    pub kill_switch: bool,
+    pub routes: Vec<RouteRule>,
+    /// When true, ALL network egress (default, split VPNs, proxies, and direct bypass) is
+    /// immediately rejected until unsealed.
+    pub network_sealed: bool,
+}
+
+impl LiveBridgePolicy {
+    pub fn for_interface(
+        interface: String,
+        vpn_provider: Option<VpnProvider>,
+        dns_servers: Vec<IpAddr>,
+        kill_switch: bool,
+    ) -> Self {
+        Self {
+            default_egress: EgressTarget::Interface { name: interface },
+            vpn_provider,
+            dns_servers,
+            kill_switch,
+            routes: Vec::new(),
+            network_sealed: false,
+        }
+    }
+
+    pub fn summary_label(&self) -> String {
+        if self.network_sealed {
+            return format!("SEALED ({})", self.default_egress.summary());
+        }
+        self.default_egress.summary()
+    }
+}
 
 /// Lock-free atomic traffic & connection counters shared across all tasks of a per-app bridge.
 #[derive(Debug, Default)]
@@ -61,26 +105,30 @@ impl ActiveConnGuard {
 
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
-        self.counters.active_connections.fetch_sub(1, Ordering::Relaxed);
+        self.counters
+            .active_connections
+            .fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 #[derive(Clone)]
 struct BridgeContext {
-    interface: String,
-    vpn_provider: Option<VpnProvider>,
-    dns_servers: Vec<IpAddr>,
-    kill_switch: bool,
+    policy: Arc<RwLock<LiveBridgePolicy>>,
+    sever_rx: watch::Receiver<u64>,
     dns_cache: DnsCache,
     udp53_blocked_until: Arc<Mutex<Option<Instant>>>,
     counters: Arc<TrafficCounters>,
 }
 
 /// Dual-protocol local **HTTP (`CONNECT` + forward) + SOCKS5** bridge pinned to a specific
-/// host network interface (e.g. AmneziaWG `utun20`, AmneziaVPN `utun6`, WireGuard `utun5`, `en0`).
+/// host network interface or upstream proxy, supporting live hot-swap policy updates,
+/// per-app split-routing (Docker subnets, corporate VPNs, domains, blocks), and live sealing.
 pub struct InterfaceBridgeProxy {
     pub listen_addr: SocketAddr,
     pub interface: String,
+    policy: Arc<RwLock<LiveBridgePolicy>>,
+    dns_cache: DnsCache,
+    sever_tx: watch::Sender<u64>,
     counters: Arc<TrafficCounters>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
@@ -100,18 +148,35 @@ impl InterfaceBridgeProxy {
         dns_servers: Vec<IpAddr>,
         kill_switch: bool,
     ) -> Result<Self> {
+        Self::start_with_policy(LiveBridgePolicy::for_interface(
+            interface,
+            vpn_provider,
+            dns_servers,
+            kill_switch,
+        ))
+        .await
+    }
+
+    pub async fn start_with_policy(policy: LiveBridgePolicy) -> Result<Self> {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
             .context("failed to bind local interface bridge proxy")?;
         let listen_addr = listener.local_addr()?;
         let (tx, mut rx) = oneshot::channel::<()>();
+        let (sever_tx, sever_rx) = watch::channel(0u64);
         let counters = Arc::new(TrafficCounters::default());
+        let dns_cache: DnsCache = Arc::new(Mutex::new(HashMap::new()));
+        let interface = policy
+            .default_egress
+            .interface_name()
+            .unwrap_or("")
+            .to_string();
+        let policy_arc = Arc::new(RwLock::new(policy));
+
         let ctx = BridgeContext {
-            interface: interface.clone(),
-            vpn_provider,
-            dns_servers,
-            kill_switch,
-            dns_cache: Arc::new(Mutex::new(HashMap::new())),
+            policy: Arc::clone(&policy_arc),
+            sever_rx,
+            dns_cache: Arc::clone(&dns_cache),
             udp53_blocked_until: Arc::new(Mutex::new(None)),
             counters: Arc::clone(&counters),
         };
@@ -135,9 +200,62 @@ impl InterfaceBridgeProxy {
         Ok(Self {
             listen_addr,
             interface,
+            policy: policy_arc,
+            dns_cache,
+            sever_tx,
             counters,
             shutdown_tx: Some(tx),
         })
+    }
+
+    /// Atomically replace the live routing policy for this running application without restarting it.
+    /// When `sever_active` is true, all currently open TCP relay streams are torn down immediately
+    /// so browser keep-alive sockets reconnect using the new policy.
+    pub fn update_policy(&mut self, new_policy: LiveBridgePolicy, sever_active: bool) {
+        self.interface = new_policy
+            .default_egress
+            .interface_name()
+            .unwrap_or("")
+            .to_string();
+        if let Ok(mut guard) = self.policy.write() {
+            *guard = new_policy;
+        }
+        if let Ok(mut cache) = self.dns_cache.lock() {
+            cache.clear();
+        }
+        if sever_active {
+            self.sever_active_connections();
+        }
+    }
+
+    /// Engage or release the interactive kill-switch seal ("Seal the Sky Cell").
+    /// When `sealed && sever_active`, all active connections are immediately severed.
+    pub fn set_sealed(&self, sealed: bool, sever_active: bool) {
+        if let Ok(mut guard) = self.policy.write() {
+            guard.network_sealed = sealed;
+        }
+        if sealed && sever_active {
+            self.sever_active_connections();
+        }
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        self.policy
+            .read()
+            .map(|g| g.network_sealed)
+            .unwrap_or(false)
+    }
+
+    pub fn current_policy(&self) -> LiveBridgePolicy {
+        self.policy
+            .read()
+            .map(|g| g.clone())
+            .expect("bridge policy lock poisoned")
+    }
+
+    pub fn sever_active_connections(&self) {
+        let next = self.sever_tx.borrow().wrapping_add(1);
+        let _ = self.sever_tx.send(next);
     }
 
     pub fn traffic_snapshot(&self) -> AppTrafficStats {
@@ -145,6 +263,7 @@ impl InterfaceBridgeProxy {
     }
 
     pub fn stop(&mut self) {
+        self.sever_active_connections();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -152,12 +271,15 @@ impl InterfaceBridgeProxy {
 }
 
 /// Live-metered bidirectional TCP pump that updates atomic RX/TX byte counters on every chunk
-/// so UI statistics update smoothly during long-lived downloads, uploads, and streams.
+/// and immediately severs the stream if the bridge policy is sealed or hot-swapped.
 async fn metered_relay(
     client: &mut TcpStream,
     outbound: &mut TcpStream,
     counters: &Arc<TrafficCounters>,
+    mut sever_rx: watch::Receiver<u64>,
 ) {
+    // Mark the current generation as seen so only FUTURE sever events terminate this stream.
+    let _ = sever_rx.borrow_and_update();
     let _guard = ActiveConnGuard::enter(counters);
     let (mut c_read, mut c_write) = client.split();
     let (mut o_read, mut o_write) = outbound.split();
@@ -196,7 +318,10 @@ async fn metered_relay(
         let _ = c_write.shutdown().await;
     };
 
-    tokio::join!(up, down);
+    tokio::select! {
+        _ = async { tokio::join!(up, down); } => {}
+        _ = sever_rx.changed() => {}
+    }
 }
 
 impl Drop for InterfaceBridgeProxy {
@@ -266,12 +391,13 @@ async fn handle_socks5_bridge(stream: &mut TcpStream, ctx: &BridgeContext) -> Re
     stream.read_exact(&mut port_bytes).await?;
     let dst_port = u16::from_be_bytes(port_bytes);
 
+    let sever_rx = ctx.sever_rx.clone();
     match connect_via_bridge_ctx(ctx, &dst_host, dst_port).await {
         Ok(mut outbound) => {
             stream
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await?;
-            metered_relay(stream, &mut outbound, &ctx.counters).await;
+            metered_relay(stream, &mut outbound, &ctx.counters, sever_rx).await;
             Ok(())
         }
         Err(e) => {
@@ -299,7 +425,9 @@ async fn handle_http_bridge(stream: &mut TcpStream, ctx: &BridgeContext) -> Resu
 
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut headers);
-    let status = req.parse(&raw_head).context("malformed HTTP proxy request")?;
+    let status = req
+        .parse(&raw_head)
+        .context("malformed HTTP proxy request")?;
     if !status.is_complete() {
         bail!("incomplete HTTP proxy request headers");
     }
@@ -312,6 +440,13 @@ async fn handle_http_bridge(stream: &mut TcpStream, ctx: &BridgeContext) -> Resu
         "HTTP/1.1"
     };
 
+    let policy_label = ctx
+        .policy
+        .read()
+        .map(|p| p.summary_label())
+        .unwrap_or_else(|_| "bridge".to_string());
+    let sever_rx = ctx.sever_rx.clone();
+
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = parse_authority(target, 443)?;
         match connect_via_bridge_ctx(ctx, &host, port).await {
@@ -319,11 +454,11 @@ async fn handle_http_bridge(stream: &mut TcpStream, ctx: &BridgeContext) -> Resu
                 stream
                     .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     .await?;
-                metered_relay(stream, &mut outbound, &ctx.counters).await;
+                metered_relay(stream, &mut outbound, &ctx.counters, sever_rx).await;
                 Ok(())
             }
             Err(e) => {
-                send_http_502(stream, &ctx.interface, &e).await;
+                send_http_502(stream, &policy_label, &e).await;
                 Err(e)
             }
         }
@@ -353,19 +488,19 @@ async fn handle_http_bridge(stream: &mut TcpStream, ctx: &BridgeContext) -> Resu
                 ctx.counters
                     .bytes_tx
                     .fetch_add(fwd_bytes.len() as u64, Ordering::Relaxed);
-                metered_relay(stream, &mut outbound, &ctx.counters).await;
+                metered_relay(stream, &mut outbound, &ctx.counters, sever_rx).await;
                 Ok(())
             }
             Err(e) => {
-                send_http_502(stream, &ctx.interface, &e).await;
+                send_http_502(stream, &policy_label, &e).await;
                 Err(e)
             }
         }
     }
 }
 
-async fn send_http_502(stream: &mut TcpStream, interface: &str, err: &anyhow::Error) {
-    let body = format!("Mord Interface Bridge ({interface}) blocked/failed: {err}\n");
+async fn send_http_502(stream: &mut TcpStream, label: &str, err: &anyhow::Error) {
+    let body = format!("Mord Bridge ({label}) blocked/failed: {err}\n");
     let resp = format!(
         "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
@@ -440,23 +575,215 @@ async fn connect_via_bridge_ctx(
     dst_host: &str,
     dst_port: u16,
 ) -> Result<TcpStream> {
-    let live_iface = match resolve_live_bridge_interface(&ctx.interface, ctx.vpn_provider) {
-        Some(ifn) => ifn,
-        None if ctx.kill_switch => {
+    let policy = ctx
+        .policy
+        .read()
+        .map(|g| g.clone())
+        .map_err(|_| anyhow::anyhow!("bridge policy lock poisoned"))?;
+
+    // 0. Interactive kill-switch seal: drop ALL egress while user is reconfiguring.
+    if policy.network_sealed {
+        ctx.counters
+            .blocked_connections
+            .fetch_add(1, Ordering::Relaxed);
+        bail!("Sky Cell sealed — network paused while reconfiguring");
+    }
+
+    // 1. Pre-DNS domain split-routing rules (first enabled match wins).
+    if dst_host.parse::<IpAddr>().is_err() {
+        for rule in policy.routes.iter().filter(|r| r.enabled) {
+            if rule.matcher.matches_domain(dst_host) {
+                return dial_via_route_action(
+                    ctx,
+                    &policy,
+                    &rule.action,
+                    &rule.label,
+                    dst_host,
+                    dst_port,
+                    None,
+                )
+                .await;
+            }
+        }
+    }
+
+    // 2. Literal IP CIDR split-routing rules (first enabled match wins).
+    if let Ok(ip) = dst_host.parse::<IpAddr>() {
+        for rule in policy.routes.iter().filter(|r| r.enabled) {
+            if rule.matcher.matches_ip(ip) {
+                return dial_via_route_action(
+                    ctx,
+                    &policy,
+                    &rule.action,
+                    &rule.label,
+                    dst_host,
+                    dst_port,
+                    Some(vec![SocketAddr::new(ip, dst_port)]),
+                )
+                .await;
+            }
+        }
+    }
+
+    // 3. Default egress target (Interface OR Upstream HTTP/SOCKS5 Proxy).
+    match &policy.default_egress {
+        EgressTarget::Proxy(proxy_cfg) => {
+            match connect_via_proxy(proxy_cfg, dst_host, dst_port).await {
+                Ok(s) => Ok(s),
+                Err(e) => {
+                    if policy.kill_switch {
+                        ctx.counters
+                            .blocked_connections
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e)
+                }
+            }
+        }
+        EgressTarget::Interface { name } => {
+            let live_iface = match resolve_live_bridge_interface(name, policy.vpn_provider) {
+                Some(ifn) => ifn,
+                None if policy.kill_switch => {
+                    ctx.counters
+                        .blocked_connections
+                        .fetch_add(1, Ordering::Relaxed);
+                    bail!(
+                        "Moon Door: interface `{name}` is unavailable; refusing fallback to other interfaces"
+                    );
+                }
+                None => name.clone(),
+            };
+
+            let targets = resolve_targets_for_interface(
+                ctx,
+                &live_iface,
+                &policy.dns_servers,
+                dst_host,
+                dst_port,
+            )
+            .await?;
+
+            // 3b. Post-DNS CIDR split-route check: if a domain resolved to an IP inside a
+            // configured CIDR rule (e.g., local Docker or corporate subnet), honor that rule!
+            let has_cidr_rules = policy
+                .routes
+                .iter()
+                .any(|r| r.enabled && matches!(r.matcher, RouteMatcher::Cidr { .. }));
+            if has_cidr_rules
+                && dst_host.parse::<IpAddr>().is_err()
+                && let Some(first_ip) = targets.first().map(|a| a.ip())
+            {
+                for rule in policy.routes.iter().filter(|r| r.enabled) {
+                    if rule.matcher.matches_ip(first_ip) {
+                        return dial_via_route_action(
+                            ctx,
+                            &policy,
+                            &rule.action,
+                            &rule.label,
+                            &first_ip.to_string(),
+                            dst_port,
+                            Some(targets),
+                        )
+                        .await;
+                    }
+                }
+            }
+
+            dial_targets_on_interface(&live_iface, dst_host, dst_port, &targets).await
+        }
+    }
+}
+
+async fn dial_via_route_action(
+    ctx: &BridgeContext,
+    policy: &LiveBridgePolicy,
+    action: &RouteAction,
+    label: &str,
+    dst_host: &str,
+    dst_port: u16,
+    pre_resolved: Option<Vec<SocketAddr>>,
+) -> Result<TcpStream> {
+    match action {
+        RouteAction::Block => {
             ctx.counters
                 .blocked_connections
                 .fetch_add(1, Ordering::Relaxed);
-            bail!(
-                "Moon Door: interface `{}` is unavailable; refusing fallback to other interfaces",
-                ctx.interface
-            );
+            let rule_name = if label.is_empty() {
+                "split-route block"
+            } else {
+                label
+            };
+            bail!("Moon Door rule `{rule_name}` blocked `{dst_host}:{dst_port}`");
         }
-        None => ctx.interface.clone(),
-    };
+        RouteAction::Direct => {
+            let targets: Vec<SocketAddr> = if let Some(t) = pre_resolved {
+                t
+            } else if let Ok(ip) = dst_host.parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, dst_port)]
+            } else {
+                tokio::net::lookup_host((dst_host, dst_port))
+                    .await
+                    .with_context(|| format!("Direct DNS lookup failed for `{dst_host}`"))?
+                    .collect()
+            };
+            dial_targets_direct(dst_host, dst_port, &targets).await
+        }
+        RouteAction::Proxy(proxy_cfg) => {
+            match connect_via_proxy(proxy_cfg, dst_host, dst_port).await {
+                Ok(s) => Ok(s),
+                Err(e) => {
+                    if policy.kill_switch {
+                        ctx.counters
+                            .blocked_connections
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e)
+                }
+            }
+        }
+        RouteAction::Interface {
+            interface,
+            dns_servers,
+            ..
+        } => {
+            let live_iface = match resolve_live_bridge_interface(interface, None) {
+                Some(ifn) => ifn,
+                None if policy.kill_switch => {
+                    ctx.counters
+                        .blocked_connections
+                        .fetch_add(1, Ordering::Relaxed);
+                    bail!(
+                        "Moon Door: split-route interface `{interface}` is unavailable; refusing fallback"
+                    );
+                }
+                None => interface.clone(),
+            };
 
-    let cached_ips = if dst_host.parse::<IpAddr>().is_err() && !ctx.dns_servers.is_empty() {
+            let targets = if let Some(t) = pre_resolved {
+                t
+            } else {
+                resolve_targets_for_interface(ctx, &live_iface, dns_servers, dst_host, dst_port)
+                    .await?
+            };
+            dial_targets_on_interface(&live_iface, dst_host, dst_port, &targets).await
+        }
+    }
+}
+
+async fn resolve_targets_for_interface(
+    ctx: &BridgeContext,
+    live_iface: &str,
+    dns_servers: &[IpAddr],
+    dst_host: &str,
+    dst_port: u16,
+) -> Result<Vec<SocketAddr>> {
+    if let Ok(ip) = dst_host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, dst_port)]);
+    }
+
+    if !dns_servers.is_empty() {
         let key = format!("{live_iface}:{}", dst_host.to_ascii_lowercase());
-        ctx.dns_cache.lock().ok().and_then(|mut guard| {
+        let cached = ctx.dns_cache.lock().ok().and_then(|mut guard| {
             if let Some((ips, ts)) = guard.get(&key) {
                 if ts.elapsed() < Duration::from_secs(60) {
                     return Some(ips.clone());
@@ -464,18 +791,14 @@ async fn connect_via_bridge_ctx(
                 guard.remove(&key);
             }
             None
-        })
-    } else {
-        None
-    };
+        });
+        if let Some(ips) = cached {
+            return Ok(ips
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, dst_port))
+                .collect());
+        }
 
-    let targets: Vec<SocketAddr> = if let Ok(ip) = dst_host.parse::<IpAddr>() {
-        vec![SocketAddr::new(ip, dst_port)]
-    } else if let Some(ips) = cached_ips {
-        ips.into_iter()
-            .map(|ip| SocketAddr::new(ip, dst_port))
-            .collect()
-    } else if !ctx.dns_servers.is_empty() {
         let skip_udp53 = ctx
             .udp53_blocked_until
             .lock()
@@ -484,17 +807,13 @@ async fn connect_via_bridge_ctx(
             .is_some_and(|until| Instant::now() < until);
 
         let ips = if skip_udp53 {
-            resolve_host_via_interface_doh(&live_iface, dst_host, &ctx.dns_servers).await?
+            resolve_host_via_interface_doh(live_iface, dst_host, dns_servers).await?
         } else {
-            match resolve_host_via_interface_dns(&live_iface, dst_host, &ctx.dns_servers).await {
+            match resolve_host_via_interface_dns(live_iface, dst_host, dns_servers).await {
                 Ok(ips) => ips,
                 Err(_) => {
-                    let ips = resolve_host_via_interface_doh(
-                        &live_iface,
-                        dst_host,
-                        &ctx.dns_servers,
-                    )
-                    .await?;
+                    let ips =
+                        resolve_host_via_interface_doh(live_iface, dst_host, dns_servers).await?;
                     if let Ok(mut guard) = ctx.udp53_blocked_until.lock() {
                         *guard = Some(Instant::now() + Duration::from_secs(60));
                     }
@@ -502,24 +821,23 @@ async fn connect_via_bridge_ctx(
                 }
             }
         };
-        let key = format!("{live_iface}:{}", dst_host.to_ascii_lowercase());
+
         if let Ok(mut guard) = ctx.dns_cache.lock() {
             if guard.len() > 512 {
                 guard.clear();
             }
             guard.insert(key, (ips.clone(), Instant::now()));
         }
-        ips.into_iter()
+        return Ok(ips
+            .into_iter()
             .map(|ip| SocketAddr::new(ip, dst_port))
-            .collect()
-    } else {
-        tokio::net::lookup_host((dst_host, dst_port))
-            .await
-            .with_context(|| format!("failed to resolve `{dst_host}`"))?
-            .collect()
-    };
+            .collect());
+    }
 
-    dial_targets_on_interface(&live_iface, dst_host, dst_port, &targets).await
+    Ok(tokio::net::lookup_host((dst_host, dst_port))
+        .await
+        .with_context(|| format!("failed to resolve `{dst_host}`"))?
+        .collect())
 }
 
 /// Dial `dst_host:dst_port` directly over `interface` using `IP_BOUND_IF` / `SO_BINDTODEVICE`,
@@ -550,6 +868,31 @@ pub async fn connect_via_interface(
     };
 
     dial_targets_on_interface(interface, dst_host, dst_port, &targets).await
+}
+
+async fn dial_targets_direct(
+    dst_host: &str,
+    dst_port: u16,
+    targets: &[SocketAddr],
+) -> Result<TcpStream> {
+    if targets.is_empty() {
+        bail!("no IP addresses resolved for `{dst_host}`");
+    }
+    let mut last_err = None;
+    for &target in targets {
+        match tokio::time::timeout(Duration::from_secs(12), TcpStream::connect(target)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => last_err = Some(anyhow::Error::from(e)),
+            Err(_) => {
+                last_err = Some(anyhow::anyhow!(
+                    "direct connect to {target} timed out"
+                ))
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        anyhow::anyhow!("failed to connect directly to `{dst_host}:{dst_port}`")
+    }))
 }
 
 async fn dial_targets_on_interface(
@@ -649,7 +992,6 @@ mod tests {
         socks_tun.read_exact(&mut r2).await.unwrap();
         assert_eq!(&r2, b"amnezia-sock-ok!");
 
-        // Verify live byte & connection counters recorded both HTTP CONNECT + SOCKS5 tunnels
         let stats = bridge.traffic_snapshot();
         assert_eq!(stats.bytes_tx, 32);
         assert_eq!(stats.bytes_rx, 32);
@@ -681,6 +1023,107 @@ mod tests {
             "Moon Door must reject traffic when target VPN interface is unavailable"
         );
         assert_eq!(bridge.traffic_snapshot().blocked_connections, 1);
+        bridge.stop();
+    }
+
+    #[tokio::test]
+    async fn test_split_route_direct_subnet_and_live_hot_swap_and_seal() {
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                if let Ok((mut s, _)) = echo_listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 64];
+                        loop {
+                            match s.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if s.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        // Start with default egress on a non-existent VPN (`utun999`, kill_switch=true),
+        // PLUS a Direct split-route rule for 127.0.0.0/8 (simulating Local Docker subnet access!).
+        let mut policy = LiveBridgePolicy::for_interface("utun999".into(), None, vec![], true);
+        policy.routes.push(RouteRule::new(
+            "Local Docker / Loopback",
+            RouteMatcher::Cidr {
+                cidr: "127.0.0.0/8".into(),
+            },
+            RouteAction::Direct,
+        ));
+        let mut bridge = InterfaceBridgeProxy::start_with_policy(policy.clone())
+            .await
+            .unwrap();
+        let socks_cfg = ProxyConfig {
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: bridge.listen_addr.port(),
+            username: None,
+            password: None,
+            via_interface: None,
+        };
+
+        // 1. Direct split-route rule succeeds even though default VPN (`utun999`) is down!
+        let mut tun = connect_via_proxy(&socks_cfg, "127.0.0.1", echo_addr.port())
+            .await
+            .unwrap();
+        tun.write_all(b"docker-ok").await.unwrap();
+        let mut resp = [0u8; 9];
+        tun.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"docker-ok");
+
+        // 2. Engage live Sky Cell Seal -> immediately severs open TCP stream & rejects new dials!
+        bridge.set_sealed(true, true);
+        assert!(bridge.is_sealed());
+        let mut eof_buf = [0u8; 8];
+        let read_res = tokio::time::timeout(Duration::from_secs(2), tun.read(&mut eof_buf))
+            .await
+            .expect("open stream should be severed promptly on seal");
+        assert!(
+            matches!(read_res, Ok(0) | Err(_)),
+            "sealed bridge must close active TCP stream"
+        );
+
+        let blocked_while_sealed =
+            connect_via_proxy(&socks_cfg, "127.0.0.1", echo_addr.port()).await;
+        assert!(
+            blocked_while_sealed.is_err(),
+            "new connections (even Direct Docker rules) must be blocked while sealed"
+        );
+
+        // 3. Hot-swap policy on the fly (remove Direct rule, switch default egress to live loopback, unseal!)
+        let lo_iface = if cfg!(target_os = "macos") { "lo0" } else { "lo" };
+        let new_policy = LiveBridgePolicy {
+            default_egress: EgressTarget::Interface {
+                name: lo_iface.into(),
+            },
+            vpn_provider: None,
+            dns_servers: vec![],
+            kill_switch: true,
+            routes: vec![],
+            network_sealed: false,
+        };
+        bridge.update_policy(new_policy, true);
+        assert!(!bridge.is_sealed());
+
+        // 4. Same bridge port now dials through the hot-swapped live interface cleanly!
+        let mut tun2 = connect_via_proxy(&socks_cfg, "127.0.0.1", echo_addr.port())
+            .await
+            .unwrap();
+        tun2.write_all(b"hotswapped").await.unwrap();
+        let mut resp2 = [0u8; 10];
+        tun2.read_exact(&mut resp2).await.unwrap();
+        assert_eq!(&resp2, b"hotswapped");
+
         bridge.stop();
     }
 }

@@ -322,6 +322,7 @@ async fn launch_managed_app(
         },
         rule_handle: Some(scope.relative_path.clone()),
         traffic: AppTrafficStats::default(),
+        network_sealed: spec.start_sealed,
     };
 
     let mut guard = state.lock().await;

@@ -1,5 +1,6 @@
 use dioxus::prelude::*;
-use dioxus_icons::lucide::{Globe, Network, Play, Trash2};
+use dioxus_i18n::t;
+use dioxus_icons::lucide::{Box as BoxIcon, Globe, Network, Play, Trash2};
 use mord_core::{ConnectionCatalog, DnsConfig, LaunchProfile, LaunchSpec};
 use uuid::Uuid;
 
@@ -19,14 +20,14 @@ pub fn ProfilesView(
         return rsx! {
             div { class: "panel",
                 div { class: "empty-state",
-                    h3 { "No saved launch profiles" }
-                    p { "Save frequently used App + Connection + DNS configurations for one-click launching." }
+                    h3 { "{t!(\"empty-profiles-title\")}" }
+                    p { "{t!(\"empty-profiles-body\")}" }
                     Button {
                         class: "pill-btn-primary",
                         variant: ButtonVariant::Primary,
                         size: ButtonSize::Sm,
                         onclick: move |_| on_open_launcher.call(()),
-                        "Create Profile in Launcher"
+                        "{t!(\"btn-create-in-launcher\")}"
                     }
                 }
             }
@@ -141,6 +142,35 @@ pub fn ProfilesView(
                                     span { class: "profile-spec-key", "DNS ({dns_tag})" }
                                     span { class: "profile-spec-val mono muted", title: "{dns_value}", "{dns_value}" }
                                 }
+                                if !prof.spec.routes.is_empty() {
+                                    {
+                                        let active_rules =
+                                            prof.spec.routes.iter().filter(|r| r.enabled).count();
+                                        let rules_text =
+                                            t!("active-rules-count", count: active_rules);
+                                        let has_docker = prof
+                                            .spec
+                                            .routes
+                                            .iter()
+                                            .any(|r| r.enabled && r.is_docker_related());
+                                        rsx! {
+                                            div { class: "profile-spec-row",
+                                                span { class: "profile-spec-key", "{t!(\"sec-split-rules\")}" }
+                                                div { class: "profile-spec-val",
+                                                    if has_docker {
+                                                        Badge {
+                                                            class: "badge-docker",
+                                                            variant: BadgeVariant::Secondary,
+                                                            BoxIcon { size: "11px" }
+                                                            "{t!(\"badge-docker\")}"
+                                                        }
+                                                    }
+                                                    span { class: "mono", "{rules_text}" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
 
                             // Footer: Moon Door status on left, Launch CTA on right
@@ -164,7 +194,7 @@ pub fn ProfilesView(
                                         size: ButtonSize::Sm,
                                         onclick: move |_| on_launch_profile.call(spec.clone()),
                                         Play { size: "12px" }
-                                        "Launch"
+                                        "{t!(\"btn-launch\")}"
                                     }
                                 }
                             }

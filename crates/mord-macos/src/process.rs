@@ -119,31 +119,33 @@ pub fn launch_app_with_bridge(
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
+    if let Some(addr) = bridge_addr {
+        let http_url = format!("http://{addr}");
+        let socks_url = format!("socks5h://{addr}");
+        cmd.env("HTTP_PROXY", &http_url);
+        cmd.env("HTTPS_PROXY", &http_url);
+        cmd.env("ALL_PROXY", &socks_url);
+        cmd.env("http_proxy", &http_url);
+        cmd.env("https_proxy", &http_url);
+        cmd.env("all_proxy", &socks_url);
+        cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
+        cmd.env("no_proxy", "localhost,127.0.0.1,::1");
+        cmd.env("MORD_BRIDGE_ADDR", addr.to_string());
+    }
     match spec.effective_egress() {
         EgressTarget::Interface { name } => {
             cmd.env("MORD_INTERFACE", &name);
-            if let Some(addr) = bridge_addr {
-                let http_url = format!("http://{addr}");
-                let socks_url = format!("socks5h://{addr}");
-                cmd.env("HTTP_PROXY", &http_url);
-                cmd.env("HTTPS_PROXY", &http_url);
-                cmd.env("ALL_PROXY", &socks_url);
-                cmd.env("http_proxy", &http_url);
-                cmd.env("https_proxy", &http_url);
-                cmd.env("all_proxy", &socks_url);
-                cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
-                cmd.env("no_proxy", "localhost,127.0.0.1,::1");
-                cmd.env("MORD_BRIDGE_ADDR", addr.to_string());
-            }
         }
         EgressTarget::Proxy(proxy) => {
-            let url = proxy.env_url();
-            cmd.env("HTTP_PROXY", &url);
-            cmd.env("HTTPS_PROXY", &url);
-            cmd.env("ALL_PROXY", &url);
-            cmd.env("http_proxy", &url);
-            cmd.env("https_proxy", &url);
-            cmd.env("all_proxy", &url);
+            if bridge_addr.is_none() {
+                let url = proxy.env_url();
+                cmd.env("HTTP_PROXY", &url);
+                cmd.env("HTTPS_PROXY", &url);
+                cmd.env("ALL_PROXY", &url);
+                cmd.env("http_proxy", &url);
+                cmd.env("https_proxy", &url);
+                cmd.env("all_proxy", &url);
+            }
             cmd.env("MORD_PROXY", proxy.redacted_url());
             if let Some(via) = proxy.via_interface {
                 cmd.env("MORD_INTERFACE", via);

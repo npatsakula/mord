@@ -30,6 +30,10 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Install Dioxus CLI (dx)
@@ -120,6 +124,11 @@ jobs:
           SYSEXT="$(find "$RUNNER_TEMP/DerivedData/Build/Products/Release" -maxdepth 1 -name '*.systemextension' -print -quit)"
           echo "sysext=$SYSEXT" >> "$GITHUB_OUTPUT"
 
+      - name: Build static amneziawg-go helpers (darwin arm64 + x86_64)
+        run: |
+          ./scripts/build-amneziawg-go.sh darwin arm64 dist/amneziawg-go-darwin-arm64
+          ./scripts/build-amneziawg-go.sh darwin x86_64 dist/amneziawg-go-darwin-x86_64
+
       - name: Package Mord.app & styled DMG installers (arm64 + x86_64)
         env:
           MORD_VERSION: ${{ steps.ver.outputs.version }}
@@ -128,8 +137,8 @@ jobs:
           MORD_APP_ENTITLEMENTS: ${{ steps.build_sysext.outputs.sysext != '' && 'macos/MordNetworkExtension/Entitlements/MordApp.entitlements' || '' }}
           MORD_APP_PROVISIONING_PROFILE: ${{ steps.apple_sign.outputs.app_profile }}
         run: |
-          MORD_TARGET_ARCH=arm64 ./scripts/package-macos.sh
-          MORD_TARGET_ARCH=x86_64 ./scripts/package-macos.sh
+          MORD_TARGET_ARCH=arm64 MORD_BUNDLED_AMNEZIAWG_GO="$PWD/dist/amneziawg-go-darwin-arm64" ./scripts/package-macos.sh
+          MORD_TARGET_ARCH=x86_64 MORD_BUNDLED_AMNEZIAWG_GO="$PWD/dist/amneziawg-go-darwin-x86_64" ./scripts/package-macos.sh
 
       - name: Notarize & staple DMGs with Apple notarytool
         if: ${{ steps.apple_sign.outputs.identity != '' }}
@@ -164,6 +173,7 @@ jobs:
           path: |
             dist/Mord-*.dmg
             dist/Mord-*.dmg.sha256
+            dist/amneziawg-go-darwin-*
 
   package-linux:
     name: Linux Tarball (${{ matrix.arch }})
@@ -192,6 +202,9 @@ jobs:
             libudev-dev
 
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
       - uses: Swatinem/rust-cache@v2
 
       - name: Resolve release version
@@ -206,9 +219,14 @@ jobs:
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
+      - name: Build static amneziawg-go helper (linux ${{ matrix.arch }})
+        run: |
+          ./scripts/build-amneziawg-go.sh linux "${{ matrix.arch }}" "dist/amneziawg-go-linux-${{ matrix.arch }}"
+
       - name: Build Linux GNOME/KDE release archive
         env:
           MORD_VERSION: ${{ steps.ver.outputs.version }}
+          MORD_BUNDLED_AMNEZIAWG_GO: ${{ github.workspace }}/dist/amneziawg-go-linux-${{ matrix.arch }}
         run: ./scripts/package-linux.sh
 
       - name: Upload Linux release artifacts
@@ -218,6 +236,7 @@ jobs:
           path: |
             dist/mord-*-linux-*.tar.gz
             dist/mord-*-linux-*.tar.gz.sha256
+            dist/amneziawg-go-linux-*
 
   publish-release:
     name: Publish GitHub Release

@@ -11,12 +11,13 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use mord_core::{
-    AppStatus, AppTrafficStats, BindingEnforcement, ConfigStore, ConfiguredConnection,
-    ConnectionCatalog, DnsConfig, EgressTarget, EngineHealth, InstalledApp, InterfaceBridgeProxy,
-    LaunchProfile, LaunchSpec, LogEntry, ManagedApp, ManagedTunnel, NetworkInterface,
-    VpnIntegration, VpnProvider, add_scoped_default_route, discover_installed_apps,
-    discover_interfaces, discover_vpn_integrations, start_scoped_tunnel, stop_scoped_tunnel,
-    toggle_vpn_integration,
+    AppLanguage, AppSettings, AppStatus, AppTrafficStats, BindingEnforcement, ConfigStore,
+    ConfiguredConnection, ConnectionCatalog, DnsConfig, EgressTarget, EngineHealth, InstalledApp,
+    InterfaceBridgeProxy, LaunchProfile, LaunchSpec, LiveBridgePolicy, LogEntry, ManagedApp,
+    ManagedTunnel, NetworkInterface, RouteAction, RouteRule, TunnelHelperStatus, VpnIntegration,
+    VpnProvider, add_scoped_default_route, detect_docker_subnets, detect_wg_binary_with_source,
+    discover_installed_apps, discover_interfaces, discover_vpn_integrations,
+    provision_amneziawg_go, start_scoped_tunnel, stop_scoped_tunnel, toggle_vpn_integration,
 };
 #[cfg(target_os = "macos")]
 use mord_core::AppTarget;
@@ -361,6 +362,42 @@ impl MordController {
         &self.logs
     }
 
+    pub fn settings(&self) -> AppSettings {
+        self.store.load_settings()
+    }
+
+    pub fn set_language(&mut self, language: AppLanguage) -> Result<AppSettings> {
+        let mut s = self.store.load_settings();
+        s.language = language;
+        self.store.save_settings(&s)?;
+        self.log_info(
+            "settings",
+            format!("UI language switched to {} ({})", language.native_name(), language.code()),
+        );
+        Ok(s)
+    }
+
+    /// Inspect where `amneziawg-go` / `wireguard-go` is resolved from (Bundled, Managed Cache,
+    /// System Installed, or Missing).
+    pub fn tunnel_helper_status(&self) -> TunnelHelperStatus {
+        detect_wg_binary_with_source(VpnProvider::Amnezia)
+    }
+
+    /// Lazily download (or build via Go) `amneziawg-go` into Mord's managed helper directory.
+    pub fn provision_tunnel_helper(&mut self) -> Result<TunnelHelperStatus> {
+        let path = provision_amneziawg_go()?;
+        let status = detect_wg_binary_with_source(VpnProvider::Amnezia);
+        self.log_info(
+            "tunnels",
+            format!(
+                "Provisioned amneziawg-go helper into {} ({})",
+                path.display(),
+                status.source.label()
+            ),
+        );
+        Ok(status)
+    }
+
     pub fn managed_apps(&mut self) -> Vec<ManagedApp> {
         // If Linux mordd is connected, pull live daemon-tracked apps too.
         #[cfg(target_os = "linux")]
@@ -378,6 +415,7 @@ impl MordController {
 
             // Sample live byte & connection counters from the app's InterfaceBridgeProxy.
             if let Some(bridge) = self.bridges.get(&app.id) {
+                app.network_sealed = bridge.is_sealed();
                 let mut snap = bridge.traffic_snapshot();
                 if let Some(&(prev_rx, prev_tx, prev_ts)) = self.traffic_samples.get(&app.id) {
                     let secs = now.duration_since(prev_ts).as_secs_f64();
@@ -471,30 +509,25 @@ impl MordController {
         let id = Uuid::new_v4();
         let engine_connected = Self::probe_engine_health().connected;
 
-        // When targeting a live interface (e.g. AmneziaVPN `utun6`, WireGuard `utun5`, `en0`)
-        // without the privileged OS kernel extension/daemon active, automatically start a
-        // zero-root local HTTP+SOCKS5 `InterfaceBridgeProxy` pinned directly to that interface
-        // via `IP_BOUND_IF` / `SO_BINDTODEVICE` with Moon Door fail-closed protection.
+        // When running without the privileged OS kernel extension/daemon active, automatically
+        // start a zero-root local HTTP+SOCKS5 `InterfaceBridgeProxy` (handling both interface
+        // binding AND upstream proxies, per-app split routes, live hot-swap, and Sky Cell seal).
         let mut active_bridge_addr = None;
         if !engine_connected
-            && let EgressTarget::Interface { ref name } = egress
             && let Some(ref rt) = self.bridge_rt
         {
+            let policy = build_live_bridge_policy(
+                &spec,
+                &resolved_dns,
+                &catalog,
+                &interfaces,
+                spec.start_sealed,
+            );
             // Spawn on the dedicated bridge runtime and receive via std mpsc so this works
             // safely even when called from inside Dioxus's or Tokio's async context.
             let (tx, rx) = std::sync::mpsc::channel();
-            let iface_name = name.clone();
-            let vpn_provider = target_iface.and_then(|i| i.vpn_provider);
-            let dns_clone = resolved_dns.clone();
-            let ks = spec.kill_switch;
             rt.spawn(async move {
-                let res = InterfaceBridgeProxy::start_with_provider(
-                    iface_name,
-                    vpn_provider,
-                    dns_clone,
-                    ks,
-                )
-                .await;
+                let res = InterfaceBridgeProxy::start_with_policy(policy).await;
                 let _ = tx.send(res);
             });
             match rx.recv() {
@@ -505,7 +538,7 @@ impl MordController {
                 Ok(Err(e)) => {
                     self.log_warn(
                         "bridge",
-                        format!("Could not start Interface Bridge for `{egress_display}` ({name}): {e}"),
+                        format!("Could not start Interface Bridge for `{egress_display}`: {e}"),
                     );
                 }
                 Err(_) => {}
@@ -532,7 +565,12 @@ impl MordController {
         {
             enforcement = BindingEnforcement::Active {
                 engine: "Interface Bridge (IP_BOUND_IF)".into(),
-                detail: format!("127.0.0.1:{} → {egress_display} (HTTP+SOCKS5)", addr.port()),
+                detail: format_bridge_enforcement_detail(
+                    addr.port(),
+                    &egress_display,
+                    &spec.routes,
+                    spec.start_sealed,
+                ),
             };
             rule_handle = Some(format!("bridge:127.0.0.1:{}", addr.port()));
         }
@@ -549,19 +587,31 @@ impl MordController {
             enforcement,
             rule_handle,
             traffic: AppTrafficStats::default(),
+            network_sealed: spec.start_sealed,
         };
 
         self.apps.insert(0, managed.clone());
         let _ = self.store.save_all(&self.apps);
 
+        let enabled_routes = spec.routes.iter().filter(|r| r.enabled).count();
         self.log_info(
             "launch",
             format!(
-                "Launched `{}` (PID {}) on {egress_display} [DNS: {}, Moon Door: {}{}]",
+                "Launched `{}` (PID {}) on {egress_display} [DNS: {}, Moon Door: {}{}{}{}]",
                 managed.spec.display_name,
                 managed.pid,
                 managed.spec.dns.summary(&managed.resolved_dns),
                 if managed.spec.kill_switch { "ON" } else { "OFF" },
+                if enabled_routes > 0 {
+                    format!(", Split Rules: {enabled_routes}")
+                } else {
+                    String::new()
+                },
+                if managed.network_sealed {
+                    ", SEALED"
+                } else {
+                    ""
+                },
                 active_bridge_addr
                     .map(|a| format!(", Bridge: 127.0.0.1:{}", a.port()))
                     .unwrap_or_default(),
@@ -569,6 +619,181 @@ impl MordController {
         );
 
         Ok(managed)
+    }
+
+    /// Returns true if the given app currently has a live hot-swappable `InterfaceBridgeProxy`.
+    pub fn has_live_bridge(&self, id: Uuid) -> bool {
+        self.bridges.contains_key(&id)
+    }
+
+    /// Auto-detect local Docker / container bridge subnets on the host.
+    pub fn detect_docker_subnets(&self) -> Vec<String> {
+        let interfaces = discover_interfaces().unwrap_or_default();
+        detect_docker_subnets(&interfaces)
+    }
+
+    /// Engage or release the interactive kill-switch seal ("Seal the Sky Cell") on a running app.
+    /// Sealing immediately severs active keep-alive TCP streams and blocks all new egress until
+    /// unsealed (ideal while switching VPNs or tuning split routes without risking any leak).
+    pub fn set_app_sealed(&mut self, id: Uuid, sealed: bool) -> Result<ManagedApp> {
+        let port = {
+            let bridge = self
+                .bridges
+                .get(&id)
+                .context("app does not have an active live bridge to seal/unseal")?;
+            bridge.set_sealed(sealed, true);
+            bridge.listen_addr.port()
+        };
+
+        let catalog = self.connection_catalog();
+        let (updated, app_name, egress_display) = {
+            let app = self
+                .apps
+                .iter_mut()
+                .find(|a| a.id == id)
+                .context("managed app not found")?;
+            app.network_sealed = sealed;
+            let egress_display = catalog.display_summary_for_spec(&app.spec);
+            if matches!(app.enforcement, BindingEnforcement::Active { .. }) {
+                app.enforcement = BindingEnforcement::Active {
+                    engine: "Interface Bridge (IP_BOUND_IF)".into(),
+                    detail: format_bridge_enforcement_detail(
+                        port,
+                        &egress_display,
+                        &app.spec.routes,
+                        sealed,
+                    ),
+                };
+            }
+            (app.clone(), app.spec.display_name.clone(), egress_display)
+        };
+
+        let _ = self.store.save_all(&self.apps);
+        if sealed {
+            self.log_warn(
+                "seal",
+                format!(
+                    "Sealed Sky Cell for `{app_name}` — all traffic blocked & active sockets severed"
+                ),
+            );
+        } else {
+            self.log_info(
+                "seal",
+                format!("Unsealed Sky Cell for `{app_name}` — traffic resumed via {egress_display}"),
+            );
+        }
+        Ok(updated)
+    }
+
+    /// Hot-swap a running application's egress target, DNS servers, Moon Door kill-switch,
+    /// and split-routing rules ON THE FLY with zero restart.
+    pub fn reconfigure_app(
+        &mut self,
+        id: Uuid,
+        mut new_spec: LaunchSpec,
+        sever_active: bool,
+        unseal: bool,
+    ) -> Result<ManagedApp> {
+        for rule in &new_spec.routes {
+            rule.matcher.validate()?;
+        }
+
+        let interfaces = discover_interfaces().unwrap_or_default();
+        let configured = self.configured_connections();
+        let tunnels = self.managed_tunnels();
+        let catalog = ConnectionCatalog::build(&configured, &tunnels, &interfaces);
+
+        if let EgressTarget::Interface { ref name } = new_spec.effective_egress() {
+            let matched = new_spec
+                .connection_id
+                .and_then(|cid| catalog.find_by_id(cid))
+                .or_else(|| catalog.find_by_interface(name));
+            if let Some(entry) = matched {
+                new_spec.connection_id = Some(entry.id);
+                new_spec.connection_name = Some(entry.name.clone());
+            }
+        }
+        let egress_display = catalog.display_summary_for_spec(&new_spec);
+        let egress = new_spec.effective_egress();
+        let target_iface = egress
+            .interface_name()
+            .and_then(|name| interfaces.iter().find(|i| i.name == name));
+        let resolved_dns = resolve_effective_dns(&new_spec.dns, target_iface);
+
+        let current_sealed = self
+            .apps
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.network_sealed)
+            .context("managed app not found")?;
+        let next_sealed = if unseal { false } else { current_sealed };
+
+        let policy = build_live_bridge_policy(
+            &new_spec,
+            &resolved_dns,
+            &catalog,
+            &interfaces,
+            next_sealed,
+        );
+
+        let bridge_port = if let Some(bridge) = self.bridges.get_mut(&id) {
+            bridge.update_policy(policy, sever_active);
+            Some(bridge.listen_addr.port())
+        } else {
+            anyhow::bail!(
+                "app does not have an active live bridge (relaunch the app to enable on-the-fly routing)"
+            );
+        };
+
+        let pid = self
+            .apps
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.pid)
+            .unwrap_or(0);
+        if pid > 0 {
+            let _ = self.register_os_binding(id, pid, &new_spec, &resolved_dns);
+        }
+
+        let updated = {
+            let app = self
+                .apps
+                .iter_mut()
+                .find(|a| a.id == id)
+                .context("managed app not found")?;
+            app.spec = new_spec.clone();
+            app.resolved_dns = resolved_dns;
+            app.network_sealed = next_sealed;
+            if let Some(port) = bridge_port {
+                app.enforcement = BindingEnforcement::Active {
+                    engine: "Interface Bridge (IP_BOUND_IF)".into(),
+                    detail: format_bridge_enforcement_detail(
+                        port,
+                        &egress_display,
+                        &app.spec.routes,
+                        next_sealed,
+                    ),
+                };
+            }
+            app.clone()
+        };
+
+        let _ = self.store.save_all(&self.apps);
+        let enabled_routes = updated.spec.routes.iter().filter(|r| r.enabled).count();
+        self.log_info(
+            "reconfig",
+            format!(
+                "Hot-swapped `{}` live → {egress_display} [DNS: {}, Rules: {}, Moon Door: {}{}{}]",
+                updated.spec.display_name,
+                updated.spec.dns.summary(&updated.resolved_dns),
+                enabled_routes,
+                if updated.spec.kill_switch { "ON" } else { "OFF" },
+                if sever_active { ", severed old sockets" } else { "" },
+                if unseal && current_sealed { ", unsealed" } else { "" },
+            ),
+        );
+
+        Ok(updated)
     }
 
     pub fn stop_app(&mut self, id: Uuid, force: bool) -> Result<()> {
@@ -718,6 +943,89 @@ pub fn resolve_effective_dns(
             .unwrap_or_default(),
         DnsConfig::Custom { servers, .. } => servers.clone(),
         DnsConfig::SystemDefault => Vec::new(),
+    }
+}
+
+fn enrich_route_rules(
+    routes: &[RouteRule],
+    catalog: &ConnectionCatalog,
+    interfaces: &[NetworkInterface],
+) -> Vec<RouteRule> {
+    routes
+        .iter()
+        .cloned()
+        .map(|mut rule| {
+            if let RouteAction::Interface {
+                ref mut interface,
+                connection_id,
+                ref mut connection_name,
+                ref mut dns_servers,
+            } = rule.action
+            {
+                if let Some(cid) = connection_id
+                    && let Some(entry) = catalog.find_by_id(cid)
+                {
+                    if let Some(ref live_if) = entry.interface {
+                        *interface = live_if.clone();
+                    }
+                    *connection_name = Some(entry.display_label.clone());
+                    if dns_servers.is_empty() {
+                        *dns_servers = resolve_effective_dns(
+                            &entry.default_dns,
+                            entry.live_interface.as_ref(),
+                        );
+                    }
+                }
+                if dns_servers.is_empty()
+                    && let Some(live) = interfaces.iter().find(|i| i.name == *interface)
+                {
+                    *dns_servers = live.dns_servers.clone();
+                }
+            }
+            rule
+        })
+        .collect()
+}
+
+fn build_live_bridge_policy(
+    spec: &LaunchSpec,
+    resolved_dns: &[IpAddr],
+    catalog: &ConnectionCatalog,
+    interfaces: &[NetworkInterface],
+    network_sealed: bool,
+) -> LiveBridgePolicy {
+    let default_egress = spec.effective_egress();
+    let vpn_provider = default_egress
+        .interface_name()
+        .and_then(|name| interfaces.iter().find(|i| i.name == name))
+        .and_then(|i| i.vpn_provider);
+    let enriched_routes = enrich_route_rules(&spec.routes, catalog, interfaces);
+    LiveBridgePolicy {
+        default_egress,
+        vpn_provider,
+        dns_servers: resolved_dns.to_vec(),
+        kill_switch: spec.kill_switch,
+        routes: enriched_routes,
+        network_sealed,
+    }
+}
+
+fn format_bridge_enforcement_detail(
+    port: u16,
+    egress_display: &str,
+    routes: &[RouteRule],
+    sealed: bool,
+) -> String {
+    let active_rules = routes.iter().filter(|r| r.enabled).count();
+    let rules_suffix = if active_rules > 0 {
+        format!(" +{active_rules} split rule{}", if active_rules == 1 { "" } else { "s" })
+    } else {
+        String::new()
+    };
+    if sealed {
+        format!("SEALED • 127.0.0.1:{port} (all egress paused)")
+    } else {
+        format!("127.0.0.1:{port} → {egress_display}{rules_suffix}")
     }
 }
 

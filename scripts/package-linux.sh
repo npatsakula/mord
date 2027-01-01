@@ -19,6 +19,20 @@ mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/share/applications" "$STAGE_DIR/systemd"
 cp "$ROOT_DIR/target/release/mord-gui" "$STAGE_DIR/bin/"
 cp "$ROOT_DIR/target/release/mord" "$STAGE_DIR/bin/"
 cp "$ROOT_DIR/target/release/mordd" "$STAGE_DIR/bin/"
+
+# Bundle amneziawg-go helper (supports both AmneziaWG and standard WireGuard offline)
+AWG_BIN="${MORD_BUNDLED_AMNEZIAWG_GO:-}"
+if [[ -z "$AWG_BIN" && "${MORD_SKIP_AWG_BUILD:-0}" != "1" ]] && command -v go >/dev/null 2>&1; then
+  AWG_BIN="$DIST_DIR/amneziawg-go-linux-${ARCH}"
+  if [[ ! -x "$AWG_BIN" ]]; then
+    "$ROOT_DIR/scripts/build-amneziawg-go.sh" linux "$ARCH" "$AWG_BIN" || AWG_BIN=""
+  fi
+fi
+if [[ -n "$AWG_BIN" && -x "$AWG_BIN" ]]; then
+  echo "==> Bundling amneziawg-go helper: $AWG_BIN"
+  cp "$AWG_BIN" "$STAGE_DIR/bin/amneziawg-go"
+  chmod +x "$STAGE_DIR/bin/amneziawg-go"
+fi
 cp "$ROOT_DIR/packaging/linux/io.mord.jailer.desktop" "$STAGE_DIR/share/applications/"
 cp "$ROOT_DIR/packaging/linux/mordd.service" "$STAGE_DIR/systemd/"
 cp "$ROOT_DIR/packaging/linux/install.sh" "$STAGE_DIR/install.sh"

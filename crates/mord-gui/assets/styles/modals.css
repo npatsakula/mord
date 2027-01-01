@@ -47,8 +47,8 @@
 }
 
 .mord-sheet {
-  width: 430px !important;
-  max-width: min(430px, 92vw) !important;
+  width: 472px !important;
+  max-width: min(472px, 94vw) !important;
   background: var(--bg-sheet-glass) !important;
   backdrop-filter: var(--glass-blur-sheet) !important;
   -webkit-backdrop-filter: var(--glass-blur-sheet) !important;
@@ -131,7 +131,8 @@
   background: var(--bg-input);
   color: var(--text-primary);
   font-size: 11px;
-  word-break: break-all;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 /* Concentric Inner Sections (12px inside 20px modal sheet) */
@@ -271,6 +272,7 @@
 }
 
 .field {
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -355,6 +357,7 @@
 }
 
 .switch-row {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;

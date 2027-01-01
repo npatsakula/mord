@@ -31,12 +31,22 @@ impl SheetSide {
 
 #[component]
 pub fn Sheet(props: DialogRootProps) -> Element {
+    let mut classes = vec![Styles::dx_sheet.to_string()];
+    let mut other_attrs = Vec::new();
+    for attr in props.attributes {
+        if attr.name == "class" {
+            if let dioxus::dioxus_core::AttributeValue::Text(t) = attr.value {
+                classes.push(t);
+            }
+        } else {
+            other_attrs.push(attr);
+        }
+    }
     let content_base = attributes!(div {
-        class: Styles::dx_sheet,
         "data-slot": "sheet-content",
         "data-side": SheetSide::Right.as_str(),
     });
-    let content_attributes = merge_attributes(vec![content_base, props.attributes]);
+    let content_attributes = merge_attributes(vec![content_base, other_attrs]);
 
     rsx! {
         dialog::DialogRoot {
@@ -48,7 +58,7 @@ pub fn Sheet(props: DialogRootProps) -> Element {
             default_open: props.default_open,
             on_open_change: props.on_open_change,
             dialog::DialogContent {
-                class: None,
+                class: Some(classes.join(" ")),
                 attributes: content_attributes,
                 {props.children}
             }

@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use anyhow::Result;
 use socket2::Socket;
 
-pub use bridge::{InterfaceBridgeProxy, connect_via_interface};
+pub use bridge::{InterfaceBridgeProxy, LiveBridgePolicy, connect_via_interface};
 pub use client::{TransparentProxyRelay, connect_via_proxy};
 pub use dns::{build_dns_a_query, parse_dns_a_answers, resolve_host_via_interface_doh};
 

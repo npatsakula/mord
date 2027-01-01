@@ -31,3 +31,4 @@ pub mod config_drawer;
 pub mod configure_connection_modal;
 pub mod import_tunnel_modal;
 pub mod launcher_modal;
+pub mod route_rules_editor;

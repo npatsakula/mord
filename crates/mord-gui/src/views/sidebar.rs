@@ -1,8 +1,9 @@
 use base64::Engine;
 use dioxus::html::input_data::MouseButton;
 use dioxus::prelude::*;
-use dioxus_icons::lucide::{Activity, Bookmark, Terminal};
-use mord_core::EngineHealth;
+use dioxus_i18n::t;
+use dioxus_icons::lucide::{Activity, Bookmark, Globe, Terminal};
+use mord_core::{AppLanguage, EngineHealth};
 
 use crate::brand_icons::IronKeyringIcon;
 use crate::views::NavTab;
@@ -17,6 +18,8 @@ pub fn Sidebar(
     profiles_count: usize,
     configured_count: usize,
     health: EngineHealth,
+    #[props(default)] language: AppLanguage,
+    #[props(default)] on_change_language: EventHandler<AppLanguage>,
     on_select_tab: EventHandler<NavTab>,
     on_drag_window: EventHandler<()>,
     on_toggle_maximize: EventHandler<()>,
@@ -88,7 +91,7 @@ pub fn Sidebar(
             }
 
             div { class: "brand",
-                div { class: "brand-mark", title: "Mord — Gaoler of the Sky Cells",
+                div { class: "brand-mark", title: "Mord",
                     img {
                         class: "brand-mark-img",
                         src: "{avatar_uri}",
@@ -100,11 +103,11 @@ pub fn Sidebar(
                         span { class: "brand-title", "Mord" }
                         span { class: "brand-version", "v{env!(\"CARGO_PKG_VERSION\")}" }
                     }
-                    div { class: "brand-sub", "Gaoler of the Sky Cells" }
+                    div { class: "brand-sub", "{t!(\"brand-subtitle\")}" }
                 }
             }
 
-            div { class: "sidebar-section-label", "The Eyrie" }
+            div { class: "sidebar-section-label", "{t!(\"sidebar-section\")}" }
 
             nav { class: "nav-section",
                 button {
@@ -112,7 +115,7 @@ pub fn Sidebar(
                     onclick: move |_| on_select_tab.call(NavTab::Apps),
                     span { class: "nav-btn-left",
                         Activity { size: "16px" }
-                        "Sky Cells"
+                        "{t!(\"nav-sky-cells\")}"
                     }
                     span { class: "nav-count", "{running_count}" }
                 }
@@ -121,7 +124,7 @@ pub fn Sidebar(
                     onclick: move |_| on_select_tab.call(NavTab::Profiles),
                     span { class: "nav-btn-left",
                         Bookmark { size: "16px" }
-                        "Warrants"
+                        "{t!(\"nav-warrants\")}"
                     }
                     span { class: "nav-count", "{profiles_count}" }
                 }
@@ -130,7 +133,7 @@ pub fn Sidebar(
                     onclick: move |_| on_select_tab.call(NavTab::Interfaces),
                     span { class: "nav-btn-left",
                         IronKeyringIcon { size: 16 }
-                        "Cell Keys"
+                        "{t!(\"nav-cell-keys\")}"
                     }
                     span { class: "nav-count", "{configured_count}" }
                 }
@@ -139,7 +142,28 @@ pub fn Sidebar(
                     onclick: move |_| on_select_tab.call(NavTab::Engine),
                     span { class: "nav-btn-left",
                         Terminal { size: "16px" }
-                        "Dungeon Log"
+                        "{t!(\"nav-dungeon-log\")}"
+                    }
+                }
+            }
+
+            // Compact live language switcher (English / 中文 / العربية RTL / हिन्दी / Русский / Português)
+            div { class: "lang-switcher",
+                span { class: "lang-switcher-icon", Globe { size: "13px" } }
+                select {
+                    class: "lang-select",
+                    aria_label: "{t!(\"language-label\")}",
+                    value: "{language.code()}",
+                    onchange: move |e: Event<FormData>| {
+                        on_change_language.call(AppLanguage::from_code(&e.value()));
+                    },
+                    for opt in AppLanguage::ALL {
+                        option {
+                            key: "lang-{opt.code()}",
+                            value: "{opt.code()}",
+                            selected: *opt == language,
+                            "{opt.native_name()}"
+                        }
                     }
                 }
             }
@@ -150,7 +174,11 @@ pub fn Sidebar(
                 div { class: "engine-pill-row",
                     span { class: "dot green" }
                     span {
-                        if health.connected { "Kernel Enforcing" } else { "Bridge Enforcing" }
+                        if health.connected {
+                            "{t!(\"engine-kernel-enforcing\")}"
+                        } else {
+                            "{t!(\"engine-bridge-enforcing\")}"
+                        }
                     }
                 }
                 div { class: "engine-pill-sub", "{health.platform} • {health.engine_name}" }

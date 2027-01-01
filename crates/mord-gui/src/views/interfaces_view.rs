@@ -1,4 +1,5 @@
 use dioxus::prelude::*;
+use dioxus_i18n::t;
 use dioxus_icons::lucide::{
     ExternalLink, Network, Pencil, Play, Plus, Power, Search, SlidersHorizontal, Trash2, Wifi,
 };
@@ -72,9 +73,9 @@ pub fn InterfacesView(
         // ====================================================================
         div { class: "vpn-section-head",
             div {
-                div { class: "vpn-section-title", "Configured Connections ({configured_entries.len()})" }
+                div { class: "vpn-section-title", "{t!(\"sec-configured-conns\")} ({configured_entries.len()})" }
                 div { class: "vpn-section-sub",
-                    "Named interfaces and scoped VPN tunnels available when caging apps. Interface names are only shown if two connections share the same name."
+                    "{t!(\"sec-configured-sub\")}"
                 }
             }
             Button {
@@ -83,7 +84,7 @@ pub fn InterfacesView(
                 size: ButtonSize::Sm,
                 onclick: move |_| on_open_import.call(()),
                 Plus { size: "13px" }
-                "Import .conf"
+                "{t!(\"btn-import-conf\")}"
             }
         }
 
@@ -253,7 +254,7 @@ pub fn InterfacesView(
         if !unconfigured_vpns.is_empty() {
             div { class: "vpn-section-head", style: "margin-top: 6px;",
                 div {
-                    div { class: "vpn-section-title", "Detected Host VPN Clients" }
+                    div { class: "vpn-section-title", "{t!(\"sec-detected-vpns\")}" }
                     div { class: "vpn-section-sub",
                         "External VPN services detected on this machine. Configure a live VPN interface to use it in the launcher."
                     }
@@ -363,7 +364,7 @@ pub fn InterfacesView(
         div { class: "panel",
             div { class: "panel-header",
                 div {
-                    span { class: "panel-title", "Unconfigured System Interfaces ({filtered_unconfigured.len()}/{unconfigured_all.len()})" }
+                    span { class: "panel-title", "{t!(\"sec-unconfigured-ifaces\")} ({filtered_unconfigured.len()}/{unconfigured_all.len()})" }
                     div { class: "muted", style: "font-size: 11.5px; margin-top: 2px;",
                         "Raw OS interfaces not yet named. Click Configure to give an interface a human-readable name for caging apps."
                     }
@@ -374,7 +375,7 @@ pub fn InterfacesView(
                         Input {
                             class: "search-input",
                             r#type: "text",
-                            placeholder: "Search unconfigured interface, IP, DNS...",
+                            placeholder: "{t!(\"search-ifaces-placeholder\")}",
                             value: "{query}",
                             oninput: move |e: FormEvent| on_query_change.call(e.value()),
                         }
@@ -480,7 +481,11 @@ pub fn InterfacesView(
                                                     } else {
                                                         ""
                                                     },
-                                                    "{scope.label()}"
+                                                    if !is_vpn && scope == RouteScope::FullTunnel {
+                                                        "{t!(\"route-default-label\")}"
+                                                    } else {
+                                                        "{scope.label()}"
+                                                    }
                                                 }
                                             }
                                             td {

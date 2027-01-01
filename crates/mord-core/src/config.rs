@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::connection::ConfiguredConnection;
-use crate::model::{LaunchProfile, ManagedApp};
+use crate::model::{AppSettings, LaunchProfile, ManagedApp};
 use crate::tunnel::ManagedTunnel;
 
 /// Storage directory root for a [`StoredRecord`] type.
@@ -208,6 +208,27 @@ impl ConfigStore {
         self.save_all(&items)?;
         Ok(items)
     }
+
+    /// Load user application settings (`settings.json`), falling back to OS locale detection.
+    pub fn load_settings(&self) -> AppSettings {
+        let path = self.config_dir.join("settings.json");
+        if !path.exists() {
+            return AppSettings::default();
+        }
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Persist user application settings (`settings.json`).
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
+        let path = self.config_dir.join("settings.json");
+        let text = serde_json::to_string_pretty(settings)?;
+        std::fs::write(&path, text)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -239,6 +260,8 @@ mod tests {
                 connection_name: Some("Corp VPN".into()),
                 dns: DnsConfig::InterfaceDefault,
                 kill_switch: true,
+                routes: vec![],
+                start_sealed: false,
                 profile_id: None,
             },
             created_at: Utc::now(),

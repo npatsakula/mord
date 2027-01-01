@@ -412,3 +412,79 @@
   background-clip: padding-box;
 }
 
+
+/* ── Compact Sidebar Language Switcher & RTL Logical Overrides ── */
+.lang-switcher {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  margin-top: 8px;
+  border-radius: 9px;
+  background: var(--bg-input);
+  border: 0.5px solid var(--border-hairline);
+}
+
+.lang-switcher-icon {
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.lang-select {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 550;
+  outline: none;
+  cursor: pointer;
+}
+
+.lang-select option {
+  background: #1c1d22;
+  color: #f4f2ec;
+}
+
+.app-shell[dir="rtl"][data-platform="macos"] .sidebar {
+  margin: var(--sidebar-inset) var(--sidebar-inset) var(--sidebar-inset) 0;
+}
+
+.app-shell[dir="rtl"] th {
+  text-align: start;
+}
+
+.app-shell[dir="rtl"] .kv-val {
+  text-align: start;
+}
+
+.app-shell[dir="rtl"] .search-wrap-icon {
+  left: auto;
+  right: 11px;
+}
+
+.app-shell[dir="rtl"] .search-input {
+  padding: 6px 34px 6px 14px !important;
+}
+
+.app-shell[dir="rtl"] tr.row-sealed {
+  box-shadow: inset -3px 0 0 rgba(239, 68, 68, 0.78);
+}
+
+/* Isolate LTR technical tokens (IPs, file paths, byte rates, PIDs, traffic lights) in Arabic RTL */
+.app-shell[dir="rtl"] .mono,
+.app-shell[dir="rtl"] .traffic-cell,
+.app-shell[dir="rtl"] .traffic-stat-val,
+.app-shell[dir="rtl"] .traffic-stat-rate,
+.app-shell[dir="rtl"] .app-cell-cmd,
+.app-shell[dir="rtl"] .win-controls {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+.app-shell[dir="rtl"] .app-cell-cmd {
+  text-align: right;
+}

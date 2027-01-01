@@ -261,6 +261,8 @@ async fn test_mock_extension_ipc_rule_registration_with_proxy() {
         connection_name: None,
         dns: DnsConfig::InterfaceDefault,
         kill_switch: true,
+        routes: vec![],
+        start_sealed: false,
         profile_id: None,
     };
 

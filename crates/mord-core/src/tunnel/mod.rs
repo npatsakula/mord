@@ -1,6 +1,7 @@
 //! Native Mord-managed scoped AmneziaWG (v1.x–v3.1) and WireGuard tunnels.
 
 pub mod conf;
+pub mod helpers;
 pub mod runner;
 
 use anyhow::{Result, bail};
@@ -12,9 +13,12 @@ use crate::proxy::interface_is_ready;
 use crate::vpn::VpnProvider;
 
 pub use conf::{WgTunnelConfig, b64_key_to_hex, build_uapi_config, parse_wg_conf};
-pub use runner::{
-    add_scoped_default_route, detect_wg_binary, start_scoped_tunnel, stop_scoped_tunnel,
+pub use helpers::{
+    TunnelHelperSource, TunnelHelperStatus, amneziawg_asset_name, apply_uapi_over_unix_socket,
+    detect_mord_cli_helper, detect_wg_binary, detect_wg_binary_with_source, ensure_wg_binary,
+    managed_helpers_dir, provision_amneziawg_go, run_uapi_tunnel_bringup,
 };
+pub use runner::{add_scoped_default_route, start_scoped_tunnel, stop_scoped_tunnel};
 
 /// A Mord-managed scoped AmneziaWG / WireGuard tunnel imported from a `.conf` file.
 ///

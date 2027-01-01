@@ -47,7 +47,7 @@
   --bg-surface-hover: rgba(34, 28, 18, 0.042);
   --bg-surface-selected: rgba(180, 126, 26, 0.12);
   --bg-input: rgba(34, 28, 18, 0.05);
-  --bg-sheet-glass: rgba(252, 250, 246, 0.97);
+  --bg-sheet-glass: rgba(252, 250, 246, 0.985);
   --bg-segmented-track: rgba(34, 28, 18, 0.065);
   --bg-segmented-thumb: #ffffff;
 
@@ -130,7 +130,7 @@
     --bg-surface-hover: rgba(255, 255, 255, 0.055);
     --bg-surface-selected: rgba(224, 168, 59, 0.14);
     --bg-input: rgba(255, 255, 255, 0.068);
-    --bg-sheet-glass: rgba(21, 22, 26, 0.97);
+    --bg-sheet-glass: rgba(21, 22, 26, 0.985);
     --bg-segmented-track: rgba(255, 255, 255, 0.075);
     --bg-segmented-thumb: rgba(255, 255, 255, 0.17);
 

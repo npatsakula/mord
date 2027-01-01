@@ -6,6 +6,7 @@ pub mod logging;
 pub mod model;
 pub mod network;
 pub mod proxy;
+pub mod routing;
 pub mod tunnel;
 pub mod vpn;
 
@@ -18,10 +19,16 @@ pub use ipc::{IpcRequest, IpcResponse, default_socket_path};
 pub use logging::{LOG_SUBSYSTEM, SystemLogInfo, init_logging, system_log_info};
 pub use model::*;
 pub use network::discover_interfaces;
-pub use proxy::InterfaceBridgeProxy;
+pub use proxy::{InterfaceBridgeProxy, LiveBridgePolicy};
+pub use routing::{
+    IpCidr, RouteAction, RouteMatcher, RouteRule, detect_docker_subnets, docker_preset_rules,
+    lan_preset_rules, match_domain_pattern, merge_unique_rules, parse_cli_route_rule,
+};
 pub use tunnel::{
-    ManagedTunnel, WgTunnelConfig, add_scoped_default_route, detect_wg_binary, parse_wg_conf,
-    start_scoped_tunnel, stop_scoped_tunnel,
+    ManagedTunnel, TunnelHelperSource, TunnelHelperStatus, WgTunnelConfig,
+    add_scoped_default_route, amneziawg_asset_name, detect_wg_binary, detect_wg_binary_with_source,
+    ensure_wg_binary, managed_helpers_dir, parse_wg_conf, provision_amneziawg_go,
+    run_uapi_tunnel_bringup, start_scoped_tunnel, stop_scoped_tunnel,
 };
 pub use vpn::{
     VpnControlKind, VpnIntegration, VpnProvider, discover_vpn_integrations, toggle_vpn_integration,

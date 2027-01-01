@@ -13,6 +13,9 @@ echo "==> Installing Mord binaries to /usr/local/bin..."
 install -Dm755 "$SCRIPT_DIR/bin/mord-gui" /usr/local/bin/mord-gui
 install -Dm755 "$SCRIPT_DIR/bin/mord" /usr/local/bin/mord
 install -Dm755 "$SCRIPT_DIR/bin/mordd" /usr/local/bin/mordd
+if [[ -f "$SCRIPT_DIR/bin/amneziawg-go" ]]; then
+  install -Dm755 "$SCRIPT_DIR/bin/amneziawg-go" /usr/local/lib/mord/amneziawg-go
+fi
 
 echo "==> Installing GNOME / KDE desktop entry and hicolor icons..."
 install -Dm644 "$SCRIPT_DIR/share/applications/io.mord.jailer.desktop" \

@@ -7,53 +7,10 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use uuid::Uuid;
 
-use crate::vpn::VpnProvider;
+use crate::tunnel::helpers::{detect_mord_cli_helper, ensure_wg_binary};
 
 use super::ManagedTunnel;
 use super::conf::build_uapi_config;
-
-/// Discover an installed `amneziawg-go` (preferred — supports both AmneziaWG and standard
-/// WireGuard!) or `wireguard-go` binary on macOS / Linux.
-pub fn detect_wg_binary(provider: VpnProvider) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = vec![
-        PathBuf::from("/Applications/AmneziaVPN.app/Contents/MacOS/amneziawg-go"),
-        PathBuf::from("/opt/zerobrew/bin/amneziawg-go"),
-        PathBuf::from("/opt/homebrew/bin/amneziawg-go"),
-        PathBuf::from("/usr/local/bin/amneziawg-go"),
-        PathBuf::from("/usr/bin/amneziawg-go"),
-    ];
-    if provider != VpnProvider::Amnezia {
-        candidates.extend([
-            PathBuf::from("/opt/zerobrew/bin/wireguard-go"),
-            PathBuf::from("/opt/homebrew/bin/wireguard-go"),
-            PathBuf::from("/usr/local/bin/wireguard-go"),
-            PathBuf::from("/usr/bin/wireguard-go"),
-        ]);
-    }
-
-    for path in candidates {
-        if path.exists() {
-            return Some(path);
-        }
-    }
-
-    let names: &[&str] = if provider == VpnProvider::Amnezia {
-        &["amneziawg-go"]
-    } else {
-        &["amneziawg-go", "wireguard-go"]
-    };
-    for name in names {
-        if let Ok(out) = Command::new("which").arg(name).output()
-            && out.status.success()
-        {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !p.is_empty() {
-                return Some(PathBuf::from(p));
-            }
-        }
-    }
-    None
-}
 
 fn resolve_endpoint_literal(endpoint: &str) -> Result<String> {
     if endpoint.parse::<std::net::SocketAddr>().is_ok() {
@@ -73,14 +30,11 @@ fn resolve_endpoint_literal(endpoint: &str) -> Result<String> {
 
 /// Bring up a Mord-managed scoped AmneziaWG / WireGuard tunnel that **never** hijacks
 /// the OS default route or system DNS. Returns `(interface_name, daemon_pid)`.
+///
+/// Automatically resolves bundled `amneziawg-go`, managed cache, system install, or lazily
+/// provisions `amneziawg-go` into Mord's managed helper directory when missing.
 pub fn start_scoped_tunnel(tunnel: &ManagedTunnel) -> Result<(String, u32)> {
-    let wg_bin = detect_wg_binary(tunnel.provider).with_context(|| {
-        if tunnel.provider == VpnProvider::Amnezia {
-            "Could not find `amneziawg-go` (expected in /Applications/AmneziaVPN.app/Contents/MacOS/amneziawg-go or PATH)."
-        } else {
-            "Could not find `amneziawg-go` or `wireguard-go` in PATH or /Applications/AmneziaVPN.app."
-        }
-    })?;
+    let wg_bin = ensure_wg_binary(tunnel.provider)?;
 
     let resolved_ep = resolve_endpoint_literal(&tunnel.config.peer_endpoint)?;
     let uapi = build_uapi_config(&tunnel.config, &resolved_ep, tunnel.force_full_allowed_ips)?;
@@ -227,6 +181,37 @@ fn start_scoped_tunnel_macos(
     let pid_s = pid_path.to_string_lossy();
     let log_s = run_dir.join("daemon.log").to_string_lossy().into_owned();
 
+    // Prefer Mord's own bundled Rust `mord internal-wg-up` helper (zero Python dependency!).
+    let bringup_block = if let Some(mord_cli) = detect_mord_cli_helper() {
+        let cli_s = mord_cli.to_string_lossy();
+        format!(
+            "DAEMON_PID=$(\"{cli_s}\" internal-wg-up --wg-bin \"{cloned_bin_s}\" --iface \"{iface}\" --uapi \"{uapi_s}\" --log \"{log_s}\")\n\
+             echo \"$DAEMON_PID\" > \"{pid_s}\""
+        )
+    } else {
+        format!(
+            r#"LOG_LEVEL=verbose nohup "{cloned_bin_s}" -f "{iface}" </dev/null >"{log_s}" 2>&1 &
+DAEMON_PID=$!
+echo "$DAEMON_PID" > "{pid_s}"
+SOCK=""
+for _ in $(seq 1 50); do
+  if [ -S "/var/run/amneziawg/{iface}.sock" ]; then SOCK="/var/run/amneziawg/{iface}.sock"; break; fi
+  if [ -S "/var/run/wireguard/{iface}.sock" ]; then SOCK="/var/run/wireguard/{iface}.sock"; break; fi
+  if ! kill -0 "$DAEMON_PID" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+if [ -z "$SOCK" ]; then
+  kill "$DAEMON_PID" >/dev/null 2>&1 || true
+  rm -f "{uapi_s}"
+  echo "Timed out waiting for WireGuard UAPI socket for {iface}: $(tail -n 5 "{log_s}" 2>/dev/null || true)" >&2
+  exit 1
+fi
+RESP=$(/usr/bin/nc -U -w 5 "$SOCK" < "{uapi_s}")
+rm -f "{uapi_s}"
+echo "$RESP" | grep -q "errno=0" || {{ echo "UAPI config rejected: $RESP" >&2; kill "$DAEMON_PID" >/dev/null 2>&1 || true; exit 1; }}"#
+        )
+    };
+
     let script = format!(
         r#"#!/bin/sh
 set -eu
@@ -234,71 +219,7 @@ mkdir -p /var/run/amneziawg /var/run/wireguard
 rm -f "/var/run/amneziawg/{iface}.sock" "/var/run/wireguard/{iface}.sock"
 cp -c "{wg_bin_s}" "{cloned_bin_s}" 2>/dev/null || cp "{wg_bin_s}" "{cloned_bin_s}"
 chmod 700 "{cloned_bin_s}"
-DAEMON_PID=$(/usr/bin/python3 - "{cloned_bin_s}" "{iface}" "{log_s}" <<'PY'
-import os, subprocess, sys
-wg_bin, iface, log_path = sys.argv[1], sys.argv[2], sys.argv[3]
-env = os.environ.copy()
-env["LOG_LEVEL"] = "verbose"
-logf = open(log_path, "wb")
-proc = subprocess.Popen(
-    [wg_bin, "-f", iface],
-    env=env,
-    stdin=subprocess.DEVNULL,
-    stdout=logf,
-    stderr=logf,
-    start_new_session=True,
-    close_fds=True,
-)
-print(proc.pid)
-PY
-)
-echo "$DAEMON_PID" > "{pid_s}"
-
-SOCK=""
-for _ in $(seq 1 50); do
-  if [ -S "/var/run/amneziawg/{iface}.sock" ]; then
-    SOCK="/var/run/amneziawg/{iface}.sock"
-    break
-  elif [ -S "/var/run/wireguard/{iface}.sock" ]; then
-    SOCK="/var/run/wireguard/{iface}.sock"
-    break
-  fi
-  if ! kill -0 "$DAEMON_PID" >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.1
-done
-
-if [ -z "$SOCK" ]; then
-  kill "$DAEMON_PID" >/dev/null 2>&1 || true
-  rm -f "{uapi_s}"
-  echo "Timed out waiting for WireGuard UAPI socket for {iface}: $(tail -n 5 "{log_s}" 2>/dev/null || true)" >&2
-  exit 1
-fi
-
-/usr/bin/python3 - "$SOCK" "{uapi_s}" <<'PY'
-import socket, sys
-sock_path, cfg_path = sys.argv[1], sys.argv[2]
-with open(cfg_path, "rb") as f:
-    payload = f.read()
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(5)
-s.connect(sock_path)
-s.sendall(payload)
-resp = b""
-while b"\n\n" not in resp:
-    chunk = s.recv(4096)
-    if not chunk:
-        break
-    resp += chunk
-s.close()
-text = resp.decode("utf-8", "replace").strip()
-if "errno=0" not in text:
-    sys.stderr.write(f"UAPI config rejected: {{text}}\n")
-    sys.exit(1)
-PY
-
-rm -f "{uapi_s}"
+{bringup_block}
 
 ifconfig {iface} inet {ipv4} {ipv4} netmask 255.255.255.255 mtu {mtu} up
 route -n add -net 0.0.0.0/0 -interface {iface} -ifscope {iface} >/dev/null 2>&1 || route -n change -net 0.0.0.0/0 -interface {iface} -ifscope {iface} >/dev/null 2>&1
@@ -396,24 +317,17 @@ fn start_scoped_tunnel_linux(
     let mtu = tunnel.config.mtu.unwrap_or(1220);
     let wg_bin_s = wg_bin.to_string_lossy();
     let uapi_s = uapi_path.to_string_lossy();
+    let log_s = run_dir.join("daemon.log").to_string_lossy().into_owned();
 
-    let script = format!(
-        r#"#!/bin/sh
-set -eu
-mkdir -p /var/run/amneziawg /var/run/wireguard
-DAEMON_PID=$(python3 - "{wg_bin_s}" "{iface}" <<'PY'
-import subprocess, sys
-proc = subprocess.Popen(
-    [sys.argv[1], "-f", sys.argv[2]],
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-    start_new_session=True,
-    close_fds=True,
-)
-print(proc.pid)
-PY
-)
+    let bringup_block = if let Some(mord_cli) = detect_mord_cli_helper() {
+        let cli_s = mord_cli.to_string_lossy();
+        format!(
+            "DAEMON_PID=$(\"{cli_s}\" internal-wg-up --wg-bin \"{wg_bin_s}\" --iface \"{iface}\" --uapi \"{uapi_s}\" --log \"{log_s}\")"
+        )
+    } else {
+        format!(
+            r#"LOG_LEVEL=verbose nohup "{wg_bin_s}" -f "{iface}" </dev/null >"{log_s}" 2>&1 &
+DAEMON_PID=$!
 SOCK=""
 for _ in $(seq 1 40); do
   for d in /var/run/amneziawg /run/amneziawg /var/run/wireguard /run/wireguard; do
@@ -430,7 +344,15 @@ resp = s.recv(4096).decode("utf-8", "replace")
 s.close()
 assert "errno=0" in resp, resp
 PY
-rm -f "{uapi_s}"
+rm -f "{uapi_s}""#
+        )
+    };
+
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+mkdir -p /var/run/amneziawg /var/run/wireguard
+{bringup_block}
 ip addr add {ipv4}/{plen4} dev {iface}
 ip link set dev {iface} mtu {mtu} up
 ip route replace default dev {iface} table {table}

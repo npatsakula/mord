@@ -1,5 +1,6 @@
 mod brand_icons;
 mod components;
+mod i18n;
 mod store;
 mod tray;
 mod views;
@@ -17,10 +18,11 @@ use dioxus::desktop::{
 };
 use dioxus::html::input_data::MouseButton;
 use dioxus::prelude::*;
+use dioxus_i18n::t;
 use dioxus_icons::lucide::{Minimize2, Play, RefreshCw};
 use dioxus_primitives::toast::{ToastOptions, use_toast};
 use mord_backend::MordController;
-use mord_core::{InterfaceKind, LaunchSpec, ManagedApp, VpnIntegration};
+use mord_core::{AppLanguage, InterfaceKind, LaunchSpec, ManagedApp, VpnIntegration};
 use uuid::Uuid;
 
 use components::button::{Button, ButtonSize, ButtonVariant};
@@ -101,6 +103,15 @@ fn MordWorkspace() -> Element {
             .expect("failed to initialize MordController");
         Arc::new(Mutex::new(ctrl))
     });
+
+    let initial_lang = use_hook(|| {
+        controller
+            .lock()
+            .map(|g| g.settings().language)
+            .unwrap_or_default()
+    });
+    let mut i18n_handle = i18n::init_i18n(initial_lang);
+    let active_lang = i18n::current_language();
 
     let start_hidden = std::env::args().any(|a| a == "--tray" || a == "--minimized");
 
@@ -302,22 +313,32 @@ fn MordWorkspace() -> Element {
     let inspected_app = ui
         .inspected_app_id()()
         .and_then(|id| apps_snapshot.iter().find(|a| a.id == id).cloned());
+    let inspected_can_live_edit = inspected_app.as_ref().is_some_and(|a| {
+        controller
+            .lock()
+            .map(|g| g.has_live_bridge(a.id))
+            .unwrap_or(false)
+    });
 
     let active_tab = ui.active_tab()();
     let page_title = match active_tab {
-        NavTab::Apps => "Sky Cells",
-        NavTab::Profiles => "Saved Warrants",
-        NavTab::Interfaces => "Cell Keys & Interfaces",
-        NavTab::Engine => "Dungeon Log & Engine",
+        NavTab::Apps => t!("page-apps-title"),
+        NavTab::Profiles => t!("page-profiles-title"),
+        NavTab::Interfaces => t!("page-interfaces-title"),
+        NavTab::Engine => t!("page-engine-title"),
     };
     let page_subtitle = match active_tab {
-        NavTab::Apps => {
-            format!("{running_count} caged • {configured_count} cell keys ready")
-        }
-        NavTab::Profiles => format!("{} saved presets", profiles_snapshot.len()),
-        NavTab::Interfaces => {
-            format!("{configured_count} configured • {unconfigured_count} unconfigured")
-        }
+        NavTab::Apps => t!(
+            "apps-subtitle",
+            running: running_count,
+            configured: configured_count
+        ),
+        NavTab::Profiles => t!("profiles-subtitle", count: profiles_snapshot.len()),
+        NavTab::Interfaces => t!(
+            "interfaces-subtitle",
+            configured: configured_count,
+            unconfigured: unconfigured_count
+        ),
         NavTab::Engine => health_snapshot.platform.clone(),
     };
 
@@ -339,6 +360,48 @@ fn MordWorkspace() -> Element {
     let ctrl_save_conn = Arc::clone(&controller);
     let ctrl_import_tun = Arc::clone(&controller);
     let ctrl_scoped_route = Arc::clone(&controller);
+    let ctrl_seal_table = Arc::clone(&controller);
+    let ctrl_seal_drawer = Arc::clone(&controller);
+    let ctrl_reconfig = Arc::clone(&controller);
+    let ctrl_lang = Arc::clone(&controller);
+    let ctrl_prov_helper = Arc::clone(&controller);
+
+    let do_toggle_seal = {
+        move |ctrl_ref: &Arc<Mutex<MordController>>, id: Uuid, sealed: bool| {
+            let res = ctrl_ref.lock().ok().map(|mut g| g.set_app_sealed(id, sealed));
+            match res {
+                Some(Ok(app)) => {
+                    toast_api.success(
+                        if sealed {
+                            "Sky Cell Sealed".to_string()
+                        } else {
+                            "Sky Cell Unsealed".to_string()
+                        },
+                        ToastOptions::new().description(if sealed {
+                            format!(
+                                "{} network paused — active sockets severed",
+                                app.spec.display_name
+                            )
+                        } else {
+                            format!("{} network resumed", app.spec.display_name)
+                        }),
+                    );
+                    if let Ok(mut g) = ctrl_ref.lock() {
+                        workspace.sync_runtime(&mut g);
+                    }
+                }
+                Some(Err(err)) => {
+                    toast_api.error(
+                        "Seal Failed".to_string(),
+                        ToastOptions::new().description(err.to_string()),
+                    );
+                }
+                None => {}
+            }
+        }
+    };
+    let mut toggle_seal_table = do_toggle_seal;
+    let mut toggle_seal_drawer = do_toggle_seal;
 
     let mut refresh_topbar_cb = refresh_all.clone();
     let mut recheck_engine_cb = refresh_all;
@@ -353,6 +416,7 @@ fn MordWorkspace() -> Element {
     rsx! {
         div {
             class: "app-shell",
+            dir: "{active_lang.dir()}",
             "data-platform": if cfg!(target_os = "macos") { "macos" } else { "linux" },
 
             Sidebar {
@@ -362,6 +426,14 @@ fn MordWorkspace() -> Element {
                 profiles_count: profiles_snapshot.len(),
                 configured_count,
                 health: health_snapshot.clone(),
+                language: active_lang,
+                on_change_language: move |lang: AppLanguage| {
+                    i18n_handle.set_language(i18n::lang_to_id(lang));
+                    if let Ok(mut g) = ctrl_lang.lock() {
+                        let _ = g.set_language(lang);
+                        workspace.logs().set(g.logs().to_vec());
+                    }
+                },
                 on_select_tab: move |tab| ui.active_tab().set(tab),
                 on_drag_window: move |_| drag_sidebar.drag(),
                 on_toggle_maximize: move |_| zoom_sidebar.toggle_maximized(),
@@ -400,7 +472,7 @@ fn MordWorkspace() -> Element {
                                 ui.win_visible().set(false);
                             },
                             Minimize2 { size: "13px" }
-                            "Tray"
+                            "{t!(\"btn-tray\")}"
                         }
                         Button {
                             class: "pill-btn",
@@ -408,7 +480,7 @@ fn MordWorkspace() -> Element {
                             size: ButtonSize::Sm,
                             onclick: move |_| refresh_topbar_cb(),
                             RefreshCw { size: "13px" }
-                            "Refresh"
+                            "{t!(\"btn-refresh\")}"
                         }
                         Button {
                             class: "pill-btn-primary",
@@ -416,7 +488,7 @@ fn MordWorkspace() -> Element {
                             size: ButtonSize::Sm,
                             onclick: move |_| ui.open_launcher(None),
                             Play { size: "12px" }
-                            "Cage App"
+                            "{t!(\"btn-cage-app\")}"
                         }
                     }
                 }
@@ -444,6 +516,9 @@ fn MordWorkspace() -> Element {
                                 on_open_launcher: move |_| ui.open_launcher(None),
                                 on_inspect_app: move |id| ui.inspected_app_id().set(Some(id)),
                                 on_stop_app: stop_from_table,
+                                on_toggle_seal: move |(id, sealed)| {
+                                    toggle_seal_table(&ctrl_seal_table, id, sealed);
+                                },
                             }
                         },
                         NavTab::Profiles => rsx! {
@@ -567,6 +642,34 @@ fn MordWorkspace() -> Element {
                                 health: health_snapshot,
                                 logs: logs_snapshot,
                                 on_recheck: move |_| recheck_engine_cb(),
+                                on_provision_helper: move |_| {
+                                    let res = ctrl_prov_helper
+                                        .lock()
+                                        .ok()
+                                        .map(|mut g| g.provision_tunnel_helper());
+                                    match res {
+                                        Some(Ok(st)) => {
+                                            toast_api.success(
+                                                "Tunnel Helper Installed".to_string(),
+                                                ToastOptions::new().description(format!(
+                                                    "{} ready ({})",
+                                                    st.binary_name,
+                                                    st.source.label()
+                                                )),
+                                            );
+                                            if let Ok(mut g) = ctrl_prov_helper.lock() {
+                                                workspace.sync_all(&mut g);
+                                            }
+                                        }
+                                        Some(Err(err)) => {
+                                            toast_api.error(
+                                                "Download Failed".to_string(),
+                                                ToastOptions::new().description(err.to_string()),
+                                            );
+                                        }
+                                        None => {}
+                                    }
+                                },
                             }
                         },
                     }
@@ -576,6 +679,7 @@ fn MordWorkspace() -> Element {
             LauncherModal {
                 open: ui.show_launcher()(),
                 catalog: catalog.clone(),
+                interfaces: ifaces_snapshot.clone(),
                 installed_apps: workspace.installed_apps()(),
                 initial_connection_id: ui.launcher_prefill_conn()(),
                 on_close: move |_| ui.show_launcher().set(false),
@@ -670,11 +774,44 @@ fn MordWorkspace() -> Element {
             ConfigDrawer {
                 app: inspected_app,
                 catalog,
+                interfaces: ifaces_snapshot,
                 profiles: workspace.profiles()(),
+                can_live_edit: inspected_can_live_edit,
                 on_close: move |_| ui.inspected_app_id().set(None),
                 on_stop: stop_from_drawer,
                 on_relaunch: launch_from_drawer,
                 on_save_profile: save_from_drawer,
+                on_toggle_seal: move |(id, sealed)| {
+                    toggle_seal_drawer(&ctrl_seal_drawer, id, sealed);
+                },
+                on_reconfigure: move |(id, new_spec, sever_active, unseal)| {
+                    let res = ctrl_reconfig
+                        .lock()
+                        .ok()
+                        .map(|mut g| g.reconfigure_app(id, new_spec, sever_active, unseal));
+                    match res {
+                        Some(Ok(app)) => {
+                            toast_api.success(
+                                "Routing Hot-Swapped".to_string(),
+                                ToastOptions::new().description(format!(
+                                    "{} updated live ({} active split rules)",
+                                    app.spec.display_name,
+                                    app.spec.routes.iter().filter(|r| r.enabled).count()
+                                )),
+                            );
+                            if let Ok(mut g) = ctrl_reconfig.lock() {
+                                workspace.sync_runtime(&mut g);
+                            }
+                        }
+                        Some(Err(err)) => {
+                            toast_api.error(
+                                "Live Update Failed".to_string(),
+                                ToastOptions::new().description(err.to_string()),
+                            );
+                        }
+                        None => {}
+                    }
+                },
             }
         }
     }

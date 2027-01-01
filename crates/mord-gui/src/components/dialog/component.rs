@@ -7,10 +7,17 @@ struct Styles;
 
 #[component]
 pub fn Dialog(props: DialogRootProps) -> Element {
-    let base = attributes!(div {
-        class: Styles::dx_dialog,
-    });
-    let merged = merge_attributes(vec![base, props.attributes]);
+    let mut classes = vec![Styles::dx_dialog.to_string()];
+    let mut other_attrs = Vec::new();
+    for attr in props.attributes {
+        if attr.name == "class" {
+            if let dioxus::dioxus_core::AttributeValue::Text(t) = attr.value {
+                classes.push(t);
+            }
+        } else {
+            other_attrs.push(attr);
+        }
+    }
 
     rsx! {
         dialog::DialogRoot {
@@ -21,8 +28,8 @@ pub fn Dialog(props: DialogRootProps) -> Element {
             default_open: props.default_open,
             on_open_change: props.on_open_change,
             dialog::DialogContent {
-                class: None,
-                attributes: merged,
+                class: Some(classes.join(" ")),
+                attributes: other_attrs,
                 {props.children}
             }
         }

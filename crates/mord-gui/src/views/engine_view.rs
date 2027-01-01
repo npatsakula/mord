@@ -1,6 +1,9 @@
 use dioxus::prelude::*;
-use dioxus_icons::lucide::RefreshCw;
-use mord_core::{EngineHealth, LogEntry, system_log_info};
+use dioxus_i18n::t;
+use dioxus_icons::lucide::{Download, RefreshCw};
+use mord_core::{
+    EngineHealth, LogEntry, VpnProvider, detect_wg_binary_with_source, system_log_info,
+};
 
 use crate::components::badge::{Badge, BadgeVariant};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
@@ -10,8 +13,10 @@ pub fn EngineView(
     health: EngineHealth,
     logs: Vec<LogEntry>,
     on_recheck: EventHandler<()>,
+    #[props(default)] on_provision_helper: EventHandler<()>,
 ) -> Element {
     let sys_log = system_log_info("gui");
+    let wg_helper = detect_wg_binary_with_source(VpnProvider::Amnezia);
     let is_macos = cfg!(target_os = "macos");
     let in_applications = is_macos
         && std::env::current_exe()
@@ -22,14 +27,14 @@ pub fn EngineView(
         div { style: "display: flex; flex-direction: column; gap: 16px;",
             div { class: "panel",
                 div { class: "panel-header",
-                    span { class: "panel-title", "OS Networking Engine Status" }
+                    span { class: "panel-title", "{t!(\"sec-engine-status\")}" }
                     Button {
                         class: "pill-btn",
                         variant: ButtonVariant::Outline,
                         size: ButtonSize::Sm,
                         onclick: move |_| on_recheck.call(()),
                         RefreshCw { size: "12px" }
-                        "Re-check Engine"
+                        "{t!(\"btn-recheck-engine\")}"
                     }
                 }
                 div { class: "engine-kv-body",
@@ -54,6 +59,36 @@ pub fn EngineView(
                         Badge { class: "badge-green", variant: BadgeVariant::Outline, "Active" }
                     }
                     div { class: "kv-row",
+                        span { class: "kv-key", "WireGuard / AmneziaWG Helper" }
+                        div { style: "display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end;",
+                            Badge {
+                                class: if wg_helper.available { "badge-green" } else { "badge-amber" },
+                                variant: BadgeVariant::Outline,
+                                "{wg_helper.binary_name} • {wg_helper.source.label()}"
+                            }
+                            if !wg_helper.available {
+                                Button {
+                                    class: "pill-btn-primary",
+                                    variant: ButtonVariant::Primary,
+                                    size: ButtonSize::Sm,
+                                    onclick: move |_| on_provision_helper.call(()),
+                                    Download { size: "12px" }
+                                    "Download Helper"
+                                }
+                            }
+                        }
+                    }
+                    div { class: "kv-row",
+                        span { class: "kv-key", "Helper Path" }
+                        span { class: "kv-val mono", style: "font-size: 11px;",
+                            if let Some(ref p) = wg_helper.path {
+                                "{p.display()}"
+                            } else {
+                                "{wg_helper.managed_dir.display()} (auto-downloads on first tunnel)"
+                            }
+                        }
+                    }
+                    div { class: "kv-row",
                         span { class: "kv-key", "System Logging" }
                         Badge { class: "badge-nic", variant: BadgeVariant::Outline, "{sys_log.backend}" }
                     }
@@ -71,7 +106,7 @@ pub fn EngineView(
             // Clear, actionable Installation & Enforcement Tiers guide
             div { class: "panel",
                 div { class: "panel-header",
-                    span { class: "panel-title", "Installation & Enforcement Modes" }
+                    span { class: "panel-title", "{t!(\"sec-install-modes\")}" }
                     if is_macos {
                         Badge {
                             class: if in_applications { "badge-green" } else { "badge-amber" },

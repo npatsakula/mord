@@ -83,6 +83,22 @@ fi
 cp "$CLI_BIN" "$APP_DIR/Contents/Helpers/mord"
 chmod +x "$APP_DIR/Contents/Helpers/mord"
 
+# Bundle amneziawg-go helper (supports both AmneziaWG and standard WireGuard offline)
+AWG_BIN="${MORD_BUNDLED_AMNEZIAWG_GO:-}"
+if [[ -z "$AWG_BIN" && "${MORD_SKIP_AWG_BUILD:-0}" != "1" ]] && command -v go >/dev/null 2>&1; then
+  AWG_BIN="$DIST_DIR/amneziawg-go-darwin-${ARCH}"
+  if [[ ! -x "$AWG_BIN" ]]; then
+    "$ROOT_DIR/scripts/build-amneziawg-go.sh" darwin "$ARCH" "$AWG_BIN" || AWG_BIN=""
+  fi
+fi
+if [[ -n "$AWG_BIN" && -x "$AWG_BIN" ]]; then
+  echo "==> Bundling amneziawg-go helper: $AWG_BIN"
+  cp "$AWG_BIN" "$APP_DIR/Contents/Helpers/amneziawg-go"
+  chmod +x "$APP_DIR/Contents/Helpers/amneziawg-go"
+else
+  echo "    (amneziawg-go not bundled locally; Mord will lazily download it on first tunnel use)"
+fi
+
 # Install Mord.icns and Info.plist
 cp "$ROOT_DIR/packaging/icons/Mord.icns" "$APP_DIR/Contents/Resources/Mord.icns"
 sed "s/__VERSION__/${VERSION}/g" "$ROOT_DIR/packaging/macos/Info.plist" > "$APP_DIR/Contents/Info.plist"
@@ -107,6 +123,9 @@ if [[ "$SIGN_ID" == "-" ]]; then
 else
   # Sign nested helpers and system extensions inside-out before signing the outer bundle
   codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP_DIR/Contents/Helpers/mord"
+  if [[ -f "$APP_DIR/Contents/Helpers/amneziawg-go" ]]; then
+    codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP_DIR/Contents/Helpers/amneziawg-go"
+  fi
   if [[ -d "$APP_DIR/Contents/Library/SystemExtensions" ]]; then
     for sysext in "$APP_DIR/Contents/Library/SystemExtensions"/*.systemextension; do
       [[ -d "$sysext" ]] || continue

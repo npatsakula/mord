@@ -509,6 +509,8 @@ mod tests {
             connection_name: Some("Old Name".into()),
             dns: DnsConfig::InterfaceDefault,
             kill_switch: true,
+            routes: vec![],
+            start_sealed: false,
             profile_id: None,
         };
 

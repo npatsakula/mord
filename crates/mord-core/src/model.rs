@@ -7,7 +7,109 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::routing::RouteRule;
 use crate::vpn::VpnProvider;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppLanguage {
+    #[default]
+    En,
+    Zh,
+    Ar,
+    Hi,
+    Ru,
+    Pt,
+}
+
+impl AppLanguage {
+    pub const ALL: &'static [Self] = &[Self::En, Self::Zh, Self::Ar, Self::Hi, Self::Ru, Self::Pt];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Zh => "zh",
+            Self::Ar => "ar",
+            Self::Hi => "hi",
+            Self::Ru => "ru",
+            Self::Pt => "pt",
+        }
+    }
+
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Self::En => "English",
+            Self::Zh => "简体中文",
+            Self::Ar => "العربية",
+            Self::Hi => "हिन्दी",
+            Self::Ru => "Русский",
+            Self::Pt => "Português",
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::En => "EN",
+            Self::Zh => "中文",
+            Self::Ar => "AR",
+            Self::Hi => "हिं",
+            Self::Ru => "RU",
+            Self::Pt => "PT",
+        }
+    }
+
+    pub fn is_rtl(self) -> bool {
+        matches!(self, Self::Ar)
+    }
+
+    pub fn dir(self) -> &'static str {
+        if self.is_rtl() { "rtl" } else { "ltr" }
+    }
+
+    pub fn from_code(s: &str) -> Self {
+        let lower = s.trim().to_ascii_lowercase();
+        let prefix = lower
+            .split(['-', '_', '.'])
+            .next()
+            .unwrap_or("");
+        match prefix {
+            "zh" => Self::Zh,
+            "ar" => Self::Ar,
+            "hi" => Self::Hi,
+            "ru" => Self::Ru,
+            "pt" => Self::Pt,
+            _ => Self::En,
+        }
+    }
+
+    pub fn detect_system() -> Self {
+        for var in ["MORD_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(val) = std::env::var(var)
+                && !val.trim().is_empty()
+                && val != "C"
+                && val != "POSIX"
+            {
+                return Self::from_code(&val);
+            }
+        }
+        Self::En
+    }
+}
+
+/// Persisted user preferences for Mord GUI / CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettings {
+    #[serde(default = "AppLanguage::detect_system")]
+    pub language: AppLanguage,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            language: AppLanguage::detect_system(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -441,6 +543,14 @@ pub struct LaunchSpec {
     /// Block outbound traffic if the target interface/proxy drops (prevent VPN/proxy leak).
     #[serde(default = "default_true")]
     pub kill_switch: bool,
+    /// Ordered per-app split-routing & bypass rules (e.g. local Docker subnets -> Direct,
+    /// corporate domains/CIDRs -> secondary VPN interface, or explicit Moon Door blocks).
+    #[serde(default)]
+    pub routes: Vec<RouteRule>,
+    /// Start the application with its Sky Cell sealed (all network traffic blocked until
+    /// the user finishes configuring routes and unseals).
+    #[serde(default)]
+    pub start_sealed: bool,
     #[serde(default)]
     pub profile_id: Option<Uuid>,
 }
@@ -574,6 +684,10 @@ pub struct ManagedApp {
     pub rule_handle: Option<String>,
     #[serde(default)]
     pub traffic: AppTrafficStats,
+    /// When true, the Sky Cell kill-switch seal is engaged — all network traffic is blocked
+    /// until the user unseals (e.g., while reconfiguring VPNs or split routes on the fly).
+    #[serde(default)]
+    pub network_sealed: bool,
 }
 
 impl ManagedApp {

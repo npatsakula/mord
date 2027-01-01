@@ -6,7 +6,8 @@ use clap::{Parser, Subcommand};
 use mord_backend::MordController;
 use mord_core::{
     AppTarget, AppTrafficStats, DnsConfig, EgressTarget, InterfaceKind, LaunchSpec, ProxyConfig,
-    system_log_info,
+    VpnProvider, detect_wg_binary_with_source, docker_preset_rules, merge_unique_rules,
+    parse_cli_route_rule, run_uapi_tunnel_bringup, system_log_info,
 };
 use uuid::Uuid;
 
@@ -69,6 +70,15 @@ enum Commands {
         /// Disable kill-switch leak protection
         #[arg(long)]
         no_kill_switch: bool,
+        /// Allow direct host access to local Docker bridges & *.docker.internal / *.orb.local
+        #[arg(long)]
+        allow_docker: bool,
+        /// Add a split-routing rule (repeatable): e.g. `172.17.0.0/16=direct`, `*.corp.internal=iface:utun5`, `10.200.0.0/16=proxy:socks5://127.0.0.1:1080`, `ads.example.com=block`
+        #[arg(long = "route")]
+        routes: Vec<String>,
+        /// Start the app with its Sky Cell sealed (all network traffic blocked until unsealed)
+        #[arg(long)]
+        sealed: bool,
         /// Working directory
         #[arg(long)]
         cwd: Option<PathBuf>,
@@ -85,6 +95,18 @@ enum Commands {
         /// Force kill (SIGKILL)
         #[arg(short, long)]
         force: bool,
+    },
+    /// Internal pure-Rust privileged UAPI tunnel bring-up helper (replaces python3 in up.sh)
+    #[command(name = "internal-wg-up", hide = true)]
+    InternalWgUp {
+        #[arg(long)]
+        wg_bin: PathBuf,
+        #[arg(long)]
+        iface: String,
+        #[arg(long)]
+        uapi: PathBuf,
+        #[arg(long)]
+        log: PathBuf,
     },
 }
 
@@ -132,22 +154,48 @@ enum TunnelAction {
         /// Tunnel name or UUID prefix
         target: String,
     },
+    /// Check or lazily download `amneziawg-go` into Mord's managed helper directory
+    Setup,
 }
 
 fn main() -> Result<()> {
     mord_core::init_logging("cli", false);
     let cli = Cli::parse();
+
+    // Fast path for privileged internal UAPI bring-up (no ConfigStore/Tokio init needed).
+    if let Commands::InternalWgUp {
+        wg_bin,
+        iface,
+        uapi,
+        log,
+    } = cli.command
+    {
+        let pid = run_uapi_tunnel_bringup(&wg_bin, &iface, &uapi, &log)?;
+        println!("{pid}");
+        return Ok(());
+    }
+
     let mut ctrl = MordController::open_default()?;
 
     match cli.command {
+        Commands::InternalWgUp { .. } => unreachable!(),
         Commands::Status => {
             let h = MordController::probe_engine_health();
             let log_info = system_log_info("gui");
+            let wg = detect_wg_binary_with_source(VpnProvider::Amnezia);
             println!("Platform:   {}", h.platform);
             println!("Engine:     {}", h.engine_name);
             println!("Connected:  {}", if h.connected { "YES" } else { "NO" });
             println!("Privileged: {}", if h.privileged { "YES" } else { "NO" });
             println!("DNS Guard:  {}", if h.dns_supported { "Supported" } else { "No" });
+            println!(
+                "Tunnel Bin: {} ({})",
+                wg.path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| format!("missing — lazy dir: {}", wg.managed_dir.display())),
+                wg.source.label()
+            );
             println!("Logging:    {} ({})", log_info.backend, log_info.target);
             println!("Inspect:    {}", log_info.inspect_command);
             println!("Detail:     {}", h.detail);
@@ -296,6 +344,32 @@ fn main() -> Result<()> {
                 ctrl.delete_tunnel(id)?;
                 println!("Removed tunnel {id}");
             }
+            TunnelAction::Setup => {
+                let cur = ctrl.tunnel_helper_status();
+                if let Some(p) = cur.path {
+                    println!(
+                        "Tunnel helper already ready: {} ({})",
+                        p.display(),
+                        cur.source.label()
+                    );
+                } else {
+                    println!(
+                        "Provisioning {} into {}...",
+                        cur.asset_name,
+                        cur.managed_dir.display()
+                    );
+                    let status = ctrl.provision_tunnel_helper()?;
+                    println!(
+                        "Installed {} ({})",
+                        status
+                            .path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default(),
+                        status.source.label()
+                    );
+                }
+            }
         },
         Commands::Interfaces { all, vpn, search } => {
             let ifaces = ctrl.interfaces()?;
@@ -369,6 +443,9 @@ fn main() -> Result<()> {
             proxy,
             dns,
             no_kill_switch,
+            allow_docker,
+            routes: raw_routes,
+            sealed,
             cwd,
             command,
         } => {
@@ -427,6 +504,15 @@ fn main() -> Result<()> {
                 (target.default_display_name(), target, Vec::new())
             };
 
+            let mut parsed_routes = Vec::new();
+            if allow_docker {
+                let live_ifaces = ctrl.interfaces().unwrap_or_default();
+                merge_unique_rules(&mut parsed_routes, docker_preset_rules(&live_ifaces));
+            }
+            for raw in &raw_routes {
+                parsed_routes.push(parse_cli_route_rule(raw)?);
+            }
+
             let spec = LaunchSpec {
                 display_name,
                 target,
@@ -439,6 +525,8 @@ fn main() -> Result<()> {
                 connection_name,
                 dns: dns_cfg,
                 kill_switch: !no_kill_switch,
+                routes: parsed_routes,
+                start_sealed: sealed,
                 profile_id: None,
             };
 
@@ -473,14 +561,24 @@ fn main() -> Result<()> {
                     AppTrafficStats::format_bytes(a.traffic.bytes_rx),
                     AppTrafficStats::format_bytes(a.traffic.bytes_tx)
                 );
+                let status_text = if a.network_sealed && a.status.is_running() {
+                    "Sealed".to_string()
+                } else {
+                    a.status.label()
+                };
+                let rule_suffix = if !a.spec.routes.is_empty() {
+                    format!(" (+{})", a.spec.routes.iter().filter(|r| r.enabled).count())
+                } else {
+                    String::new()
+                };
                 println!(
                     "{:<10} {:<16} {:<8} {:<20} {:<18} {:<10} {}",
                     &a.id.to_string()[..8],
                     truncate(&a.spec.display_name, 15),
                     a.pid,
-                    truncate(&egress_label, 19),
+                    truncate(&format!("{egress_label}{rule_suffix}"), 19),
                     truncate(&traffic, 17),
-                    a.status.label(),
+                    status_text,
                     a.uptime_display(),
                 );
             }
