@@ -361,7 +361,24 @@ impl TestTopology {
             .spawn()
             .expect("spawn netns server");
         self.bg_children.push(child);
-        std::thread::sleep(Duration::from_millis(200));
+
+        // Wait deterministically until the probe server is actually listening on `arg1`.
+        let port_needle = arg1
+            .rsplit_once(':')
+            .map(|(_, p)| format!(":{p}"))
+            .unwrap_or_else(|| arg1.to_string());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(out) = Command::new("ip")
+                .args(["netns", "exec", ns, "ss", "-tuln"])
+                .output()
+                && String::from_utf8_lossy(&out.stdout).contains(&port_needle)
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("netns probe `{action}` failed to bind `{arg1}` in `{ns}` within 5s");
     }
 
     fn cleanup_network(&mut self) {
