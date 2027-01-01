@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -49,6 +49,7 @@ pub struct RoutingPlan {
     pub app_id: Uuid,
     pub cgroup_rel_path: String,
     pub interface_name: Option<String>,
+    pub interface_ipv4: Option<Ipv4Addr>,
     pub interface_index: u32,
     pub has_global_ipv6: bool,
     pub fwmark: u32,
@@ -79,6 +80,7 @@ impl RoutingPlan {
             app_id,
             cgroup_rel_path: scope.relative_path.clone(),
             interface_name: Some(iface.name.clone()),
+            interface_ipv4: iface.ipv4.first().copied(),
             interface_index: idx,
             has_global_ipv6: iface.has_global_ipv6(),
             fwmark: FWMARK_BASE | (idx & 0x0000_ffff),
@@ -105,6 +107,7 @@ impl RoutingPlan {
             app_id,
             cgroup_rel_path: scope.relative_path.clone(),
             interface_name: None,
+            interface_ipv4: None,
             interface_index: 0,
             has_global_ipv6: false,
             fwmark: 0,
@@ -127,6 +130,7 @@ impl RoutingPlan {
             app_id,
             cgroup_rel_path: scope.relative_path.clone(),
             interface_name: None,
+            interface_ipv4: None,
             interface_index: 0,
             has_global_ipv6: false,
             fwmark: 0,
@@ -314,6 +318,17 @@ add chain inet {NFT_TABLE} postrouting {{ type nat hook postrouting priority src
         if let Some(ref iface_name) = self.interface_name {
             let mark_hex = format!("0x{:08x}", self.fwmark);
 
+            // When a local DNS forwarder is active, let port 53 skip fwmark so `nat_output`
+            // intercepts it directly into `InterfaceDnsForwarder` (which binds `SO_BINDTODEVICE`).
+            if self.dns_forwarder_addr.is_some() {
+                script.push_str(&format!(
+                    "add rule inet {NFT_TABLE} output socket cgroupv2 level 2 \"{cg}\" udp dport 53 accept comment \"{comment}\"\n"
+                ));
+                script.push_str(&format!(
+                    "add rule inet {NFT_TABLE} output socket cgroupv2 level 2 \"{cg}\" tcp dport 53 accept comment \"{comment}\"\n"
+                ));
+            }
+
             // Mark all non-loopback traffic from this cgroup v2 scope (defeats explicit bind(default_nic_ip)).
             script.push_str(&format!(
                 "add rule inet {NFT_TABLE} output socket cgroupv2 level 2 \"{cg}\" oifname != \"lo\" meta mark set {mark_hex} comment \"{comment}\"\n"
@@ -346,17 +361,33 @@ add chain inet {NFT_TABLE} postrouting {{ type nat hook postrouting priority src
             ));
         }
 
-        // Hardcoded DNS leak defense: redirect ALL UDP/TCP port 53 (including 8.8.8.8:53 and 127.0.0.53:53)
-        // from this cgroup into the interface-bound DNS forwarder, and drop bypass DoT (port 853).
-        // Using `redirect to :PORT` works natively on loopback without requiring `route_localnet=1`.
+        // Hardcoded DNS leak defense: intercept ALL UDP/TCP port 53 (including 8.8.8.8:53 and
+        // 127.0.0.53:53) from this cgroup into the interface-bound DNS forwarder, and drop DoT (853).
+        // DNATing external `:53` to `<iface_ipv4>:<dns_port>` (which is in the `local` routing table)
+        // avoids `route_localnet=1`, while `filter_input` blocks any non-loopback access to `<dns_port>`.
         if let Some(dns_addr) = self.dns_forwarder_addr {
             let dns_port = dns_addr.port();
             script.push_str(&format!(
-                "add rule inet {NFT_TABLE} nat_output socket cgroupv2 level 2 \"{cg}\" ip daddr != 127.0.0.0/8 udp dport 53 redirect to :{dns_port} comment \"{comment}\"\n"
+                "add rule inet {NFT_TABLE} filter_input iifname != \"lo\" udp dport {dns_port} drop comment \"{comment}\"\n"
             ));
             script.push_str(&format!(
-                "add rule inet {NFT_TABLE} nat_output socket cgroupv2 level 2 \"{cg}\" ip daddr != 127.0.0.0/8 tcp dport 53 redirect to :{dns_port} comment \"{comment}\"\n"
+                "add rule inet {NFT_TABLE} filter_input iifname != \"lo\" tcp dport {dns_port} drop comment \"{comment}\"\n"
             ));
+            if let Some(iface_ip4) = self.interface_ipv4 {
+                script.push_str(&format!(
+                    "add rule inet {NFT_TABLE} nat_output socket cgroupv2 level 2 \"{cg}\" ip daddr != 127.0.0.0/8 udp dport 53 dnat ip to {iface_ip4}:{dns_port} comment \"{comment}\"\n"
+                ));
+                script.push_str(&format!(
+                    "add rule inet {NFT_TABLE} nat_output socket cgroupv2 level 2 \"{cg}\" ip daddr != 127.0.0.0/8 tcp dport 53 dnat ip to {iface_ip4}:{dns_port} comment \"{comment}\"\n"
+                ));
+            } else {
+                script.push_str(&format!(
+                    "add rule inet {NFT_TABLE} nat_output socket cgroupv2 level 2 \"{cg}\" ip daddr != 127.0.0.0/8 udp dport 53 redirect to :{dns_port} comment \"{comment}\"\n"
+                ));
+                script.push_str(&format!(
+                    "add rule inet {NFT_TABLE} nat_output socket cgroupv2 level 2 \"{cg}\" ip daddr != 127.0.0.0/8 tcp dport 53 redirect to :{dns_port} comment \"{comment}\"\n"
+                ));
+            }
             script.push_str(&format!(
                 "add rule inet {NFT_TABLE} nat_output socket cgroupv2 level 2 \"{cg}\" ip daddr 127.0.0.53 udp dport 53 redirect to :{dns_port} comment \"{comment}\"\n"
             ));
@@ -443,6 +474,17 @@ add chain inet {NFT_TABLE} postrouting {{ type nat hook postrouting priority src
     }
 
     fn apply_ip_rules(&self) -> Result<()> {
+        // Policy-routed interfaces (VPN tunnels, secondary NICs) receive return packets whose
+        // source IPs are not routed via that interface in the `main` table. Setting RFC3704
+        // loose reverse-path filtering (`rp_filter = 2`) strictly on the bound interface prevents
+        // the Linux kernel from silently dropping return traffic as martians.
+        if let Some(ref iface) = self.interface_name {
+            enable_loose_rp_filter(iface);
+        }
+        for iface in self.extra_interfaces.keys() {
+            enable_loose_rp_filter(iface);
+        }
+
         for args in self.render_ip_commands() {
             // `ip rule` does not support `replace` in iproute2; make `add` idempotent by
             // deleting any identical existing rule first (ignoring ENOENT).
@@ -785,6 +827,13 @@ fn parse_ss_endpoint(raw: &str) -> Option<(IpAddr, u16)> {
     Some((ip, port))
 }
 
+fn enable_loose_rp_filter(iface: &str) {
+    let path = format!("/proc/sys/net/ipv4/conf/{iface}/rp_filter");
+    if let Err(err) = std::fs::write(&path, "2\n") {
+        tracing::debug!(interface = iface, error = %err, "could not set rp_filter=2");
+    }
+}
+
 fn run_nft_script(script: &str) -> Result<()> {
     use std::io::Write;
     use std::process::Stdio;
@@ -814,7 +863,6 @@ fn run_nft_script(script: &str) -> Result<()> {
 mod tests {
     use super::*;
     use mord_core::InterfaceKind;
-    use std::net::Ipv4Addr;
 
     fn sample_vpn_iface(name: &str, index: u32) -> NetworkInterface {
         NetworkInterface {
@@ -850,7 +898,8 @@ mod tests {
         assert!(nft.contains("socket cgroupv2 level 2 \"mord.slice/mord-000000000000.scope\""));
         assert!(nft.contains("meta mark set 0x4d000007"));
         assert!(nft.contains("oifname \"wg0\" masquerade"));
-        assert!(nft.contains("udp dport 53 redirect to :53530"));
+        assert!(nft.contains("udp dport 53 dnat ip to 10.8.7.2:53530"));
+        assert!(nft.contains("iifname != \"lo\" udp dport 53530 drop"));
         assert!(nft.contains("meta nfproto ipv6 ip6 daddr != ::1 drop"));
         assert!(nft.contains("tcp dport 853 drop"));
         assert!(nft.contains("mord-tx-00000000000000000000000000000000"));

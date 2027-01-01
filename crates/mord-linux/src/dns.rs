@@ -24,10 +24,20 @@ pub struct InterfaceDnsForwarder {
 
 impl InterfaceDnsForwarder {
     pub async fn start(interface: String, upstream_servers: Vec<IpAddr>) -> Result<Self> {
-        let listener = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        // On Linux, bind `0.0.0.0:0` so nftables `nat_output` can DNAT external `:53` queries
+        // to the target interface's local IPv4 address without requiring `route_localnet=1`
+        // (nftables `filter_input` blocks non-loopback access to this port).
+        // `listen_addr` still advertises `127.0.0.1:<port>` for per-app `/etc/resolv.conf`.
+        let bind_ip = if cfg!(target_os = "linux") {
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
+        let listener = UdpSocket::bind(SocketAddr::from((bind_ip, 0)))
             .await
             .context("failed to bind local DNS forwarder socket")?;
-        let listen_addr = listener.local_addr()?;
+        let port = listener.local_addr()?.port();
+        let listen_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let listener = Arc::new(listener);
 
         let (tx, mut rx) = oneshot::channel::<()>();
